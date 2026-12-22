@@ -3,17 +3,22 @@ package com.example.order.utils;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.mockito.Mockito.mockStatic;
 
 import com.example.order.dto.CreateOrderRequest;
 import com.example.order.dto.OrderItemRequest;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import java.util.zip.ZipInputStream;
+import org.apache.poi.openxml4j.opc.OPCPackage;
 import org.apache.poi.openxml4j.util.ZipSecureFile;
 import org.apache.poi.ss.usermodel.Cell;
 import org.apache.poi.ss.usermodel.CellType;
@@ -26,6 +31,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedStatic;
 
 class ReadXlsxTest {
 
@@ -286,11 +292,11 @@ class ReadXlsxTest {
 
     @Test
     void readsAsManyRowsAsAllowedAndRejectsOneMore() throws Exception {
-        byte[] largest = XlsxFixtures.withOrderLines(ReadXlsx.MAX_ROWS);
+        byte[] largest = XlsxFixtures.withOrderLines(ReadXlsx.MAX_DATA_ROWS);
 
-        assertThat(ReadXlsx.readOrder(new ByteArrayInputStream(largest)).items()).hasSize(ReadXlsx.MAX_ROWS)
+        assertThat(ReadXlsx.readOrder(new ByteArrayInputStream(largest)).items()).hasSize(ReadXlsx.MAX_DATA_ROWS)
                 .allMatch(new OrderItemRequest(null, "BOLT", 1, 25L)::equals);
-        assertRejectedBeforeLoading(XlsxFixtures.withOrderLines(ReadXlsx.MAX_ROWS + 1), "more than 5000 rows");
+        assertRejectedBeforeLoading(XlsxFixtures.withOrderLines(ReadXlsx.MAX_DATA_ROWS + 1), "more than 5000 rows");
     }
 
     @Test
@@ -318,12 +324,136 @@ class ReadXlsxTest {
     }
 
     @Test
-    void rejectsZipBombs() {
-        byte[] file = XlsxFixtures.withSheetData(" ".repeat(50 * 1024 * 1024));
+    void withoutExcelRow1EveryRowIsADataRow() throws Exception {
+        byte[] largest = XlsxFixtures.withOrderLinesButNoHeader(ReadXlsx.MAX_DATA_ROWS); // Excel rows 2 to 5001
+        assertThat(ReadXlsx.readOrder(new ByteArrayInputStream(largest)).items()).hasSize(5_000);
+        assertThat(ReadXlsx.readOrderWithMeta(new ByteArrayInputStream(largest)).rows()).hasSize(5_000);
 
-        assertThat(file.length).isLessThan(ReadXlsx.MAX_FILE_BYTES);
-        assertThatThrownBy(() -> ReadXlsx.readOrder(new ByteArrayInputStream(file)))
-                .hasStackTraceContaining("Zip bomb detected");
+        assertRejectedBeforeLoading(XlsxFixtures.withOrderLinesButNoHeader(ReadXlsx.MAX_DATA_ROWS + 1),
+                "more than 5000 rows");
+    }
+
+    @Test
+    void aHeaderInAnotherSheetOrARepeatedHeaderDoesNotMakeRoomForMoreRows() {
+        byte[] tooMany = XlsxFixtures.withOrderLinesButNoHeader(ReadXlsx.MAX_DATA_ROWS + 1);
+        String headerOnly = "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+                + "<sheetData><row r=\"1\"/></sheetData></worksheet>";
+        assertRejectedBeforeLoading(XlsxFixtures.addParts(tooMany, Map.of("xl/worksheets/sheet2.xml", headerOnly)),
+                "more than 5000 rows");
+        assertRejectedBeforeLoading(XlsxFixtures.withSheetData("<row r=\"1\"/>".repeat(5_002)), "more than 5000 rows");
+    }
+
+    /** The limit both readers apply to the loaded sheet, independently of the check before loading. */
+    @Test
+    void readersCountDataRowsThemselves() throws Exception {
+        try (XSSFWorkbook wb = new XSSFWorkbook()) {
+            Sheet sheet = wb.createSheet();
+            for (int r = 1; r <= ReadXlsx.MAX_DATA_ROWS; r++) {
+                sheet.createRow(r);
+            }
+            assertThat(ReadXlsx.dataRows(sheet)).hasSize(ReadXlsx.MAX_DATA_ROWS);
+            sheet.createRow(0); // a header does not count
+            assertThat(ReadXlsx.dataRows(sheet)).hasSize(ReadXlsx.MAX_DATA_ROWS);
+
+            sheet.createRow(ReadXlsx.MAX_DATA_ROWS + 1);
+            assertThatThrownBy(() -> ReadXlsx.dataRows(sheet))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("more than 5000 rows");
+        }
+    }
+
+    /** OPCPackage.open turns all of these into objects, so they have to be counted before it is called. */
+    @ParameterizedTest
+    @ValueSource(strings = {"[Content_Types].xml", "_rels/.rels", "docProps/core.xml", "docProps/app.xml",
+            "xl/_rels/workbook.xml.rels"})
+    void countsElementsOfPackageLevelXml(String part) {
+        byte[] file = XlsxFixtures.replacePart(XlsxFixtures.orderBySku(), part,
+                "<root>" + numbered("<x%d/>", ReadXlsx.MAX_XML_ELEMENTS) + "</root>");
+
+        assertRejectedBeforeLoading(file, "too much content");
+    }
+
+    @Test
+    void addsUpTheElementsOfAllParts() {
+        String half = "<root>" + numbered("<x%d/>", ReadXlsx.MAX_XML_ELEMENTS / 2) + "</root>";
+        byte[] file = XlsxFixtures.addParts(XlsxFixtures.orderBySku(), Map.of("custom/a.xml", half, "custom/b.xml", half));
+
+        assertRejectedBeforeLoading(file, "too much content");
+    }
+
+    @Test
+    void acceptsAsManyZipEntriesAsAllowedAndRejectsOneMore() throws Exception {
+        byte[] file = XlsxFixtures.orderBySku(new Object[] {"BOLT", 1, 25});
+
+        byte[] largest = withEntries(file, ReadXlsx.MAX_ZIP_ENTRIES);
+        assertThat(ReadXlsx.readOrder(new ByteArrayInputStream(largest)).items()).hasSize(1);
+        assertThat(ReadXlsx.readOrderWithMeta(new ByteArrayInputStream(largest)).rows()).hasSize(1);
+
+        assertRejectedBeforeLoading(withEntries(file, ReadXlsx.MAX_ZIP_ENTRIES + 1), "more than 100 zip entries");
+    }
+
+    @Test
+    void limitsTheUnzippedSizeOfAllEntriesTogether() {
+        String compressible = "<x>" + numbered("%d" + "a".repeat(80), 75_000) + "</x>";
+        assertThat(compressible.length()).isBetween(6_000_000, ReadXlsx.MAX_ENTRY_BYTES);
+        byte[] file = XlsxFixtures.addParts(XlsxFixtures.orderBySku(),
+                Map.of("custom/a.xml", compressible, "custom/b.xml", compressible, "custom/c.xml", compressible));
+
+        assertRejectedBeforeLoading(file, "too much content");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "<!DOCTYPE x [<!ENTITY e \"<a/><a/>\">]><x>&e;</x>",
+            "<!DOCTYPE x SYSTEM \"file:///etc/passwd\"><x/>",
+            "<x><unclosed></x>"})
+    void rejectsDoctypesAndMalformedXmlBeforeLoading(String content) {
+        for (String part : new String[] {"[Content_Types].xml", "docProps/core.xml"}) {
+            assertRejectedBeforeLoading(XlsxFixtures.replacePart(XlsxFixtures.orderBySku(), part, content),
+                    content.startsWith("<!") ? "document type declaration" : "malformed XML");
+        }
+    }
+
+    /** POI repairs unclosed br tags in VML, so such a part must neither be refused nor escape the limit. */
+    @Test
+    void countsAlmostXmlPartsWithoutRefusingThem() throws Exception {
+        byte[] file = withVml("<xml><br></xml>");
+        assertThat(ReadXlsx.readOrder(new ByteArrayInputStream(file)).items()).hasSize(1);
+
+        assertRejectedBeforeLoading(withVml("<xml><br>" + numbered("<x%d/>", ReadXlsx.MAX_XML_ELEMENTS) + "</br></xml>"
+                + "</xml>"), "too much content");
+    }
+
+    private static byte[] withVml(String content) {
+        byte[] file = XlsxFixtures.orderBySku(new Object[] {"BOLT", 1, 25});
+        String types = """
+                <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+                <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+                <Default Extension="xml" ContentType="application/xml"/>
+                <Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/>
+                <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+                <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+                <Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>
+                </Types>""";
+        return XlsxFixtures.addParts(XlsxFixtures.replacePart(file, "[Content_Types].xml", types),
+                Map.of("xl/drawings/vmlDrawing1.vml", content));
+    }
+
+    private static byte[] withEntries(byte[] file, int count) throws IOException {
+        int present = 0;
+        try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(file))) {
+            while (zip.getNextEntry() != null) {
+                present++;
+            }
+        }
+        return XlsxFixtures.addParts(file, IntStream.range(present, count).boxed()
+                .collect(Collectors.toMap("custom/part%d.xml"::formatted, i -> "<x/>")));
+    }
+
+    @Test
+    void rejectsZipBombs() {
+        assertRejectedBeforeLoading(XlsxFixtures.withSheetData(" ".repeat(50 * 1024 * 1024)), "too much content");
+        assertRejectedBeforeLoading(XlsxFixtures.withSheetData(" ".repeat(1024 * 1024)), "compressed too much");
+
         assertThat(ZipSecureFile.getMaxEntrySize()).isEqualTo(8L * 1024 * 1024);
         assertThat(ZipSecureFile.getMinInflateRatio()).isEqualTo(0.01);
     }
@@ -350,10 +480,13 @@ class ReadXlsxTest {
 
     private static void assertRejectedBeforeLoading(byte[] file, String message) {
         assertThat(file.length).isLessThanOrEqualTo(ReadXlsx.MAX_FILE_BYTES);
-        assertThatThrownBy(() -> ReadXlsx.readOrder(new ByteArrayInputStream(file)))
-                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining(message);
-        assertThatThrownBy(() -> ReadXlsx.readOrderWithMeta(new ByteArrayInputStream(file)))
-                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining(message);
+        try (MockedStatic<OPCPackage> poi = mockStatic(OPCPackage.class)) {
+            assertThatThrownBy(() -> ReadXlsx.readOrder(new ByteArrayInputStream(file)))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining(message);
+            assertThatThrownBy(() -> ReadXlsx.readOrderWithMeta(new ByteArrayInputStream(file)))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining(message);
+            poi.verifyNoInteractions();
+        }
     }
 
     private static void assertRejectedByBothReaders(byte[] file) {

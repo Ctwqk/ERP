@@ -1,10 +1,14 @@
 package com.example.order.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.example.common.events.DocumentUploadEvent;
+import com.example.common.events.EventTopology;
 import com.example.document.domain.Document;
 import com.example.document.repository.DocumentRepository;
 import com.example.item.ContainersConfig;
@@ -19,6 +23,7 @@ import com.jayway.jsonpath.JsonPath;
 import io.minio.MinioClient;
 import io.minio.PutObjectArgs;
 import java.io.ByteArrayInputStream;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -29,14 +34,17 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.data.domain.Pageable;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.web.server.ResponseStatusException;
 
 /** Import provenance and serialization against real PostgreSQL and MinIO. */
 @SpringBootTest(classes = ItemServiceApplication.class)
@@ -45,6 +53,7 @@ import org.springframework.test.web.servlet.MockMvc;
 class OrderImportIT {
 
     @Autowired MockMvc mvc;
+    @Autowired RabbitTemplate rabbit;
     @Autowired OrderService service;
     @Autowired OrderRepository orders;
     @Autowired DocumentRepository documents;
@@ -53,13 +62,20 @@ class OrderImportIT {
     @Autowired @Qualifier("minioClient") MinioClient minio;
 
     private Document spreadsheet(UUID owner, String sku) throws Exception {
+        createItem(sku);
+        return upload(owner, XlsxFixtures.orderBySku(new Object[] {sku, 4, 100}));
+    }
+
+    private void createItem(String sku) {
         Item item = new Item();
         item.setSkuCode(sku);
         item.setName(sku);
         item.setItemType(Item.ItemType.FG);
         item.setBaseUom(uoms.findByCode("EA").orElseThrow());
         items.saveAndFlush(item);
-        byte[] bytes = XlsxFixtures.orderBySku(new Object[] {sku, 4, 100});
+    }
+
+    private Document upload(UUID owner, byte[] bytes) throws Exception {
         String key = "import-review/" + UUID.randomUUID();
         minio.putObject(PutObjectArgs.builder().bucket("it-assets").object(key)
                 .stream(new ByteArrayInputStream(bytes), bytes.length, -1).build());
@@ -101,6 +117,26 @@ class OrderImportIT {
         assertThat(imported.totalAmountCents()).isEqualTo(400L);
         assertThat(imported.items()).singleElement().satisfies(line -> assertThat(line.quantity()).isEqualTo(4));
         assertThat(service.importOrderFromDocument(doc.getId(), uploader.toString()).id()).isEqualTo(imported.id());
+    }
+
+    /** Through the real listener container, whose retry would redeliver the event if the listener threw. */
+    @Test
+    void spreadsheetWithTooManyRowsIsDroppedWithoutBlockingTheNextOne() throws Exception {
+        UUID uploader = UUID.randomUUID();
+        createItem("BOLT"); // so that only the row limit keeps the first file from being imported
+        Document tooManyRows = upload(uploader, XlsxFixtures.withOrderLinesButNoHeader(5_001));
+        Document valid = spreadsheet(uploader, "NEXT-" + UUID.randomUUID());
+
+        rabbit.convertAndSend(EventTopology.DOCUMENT_EXCHANGE, EventTopology.DOCUMENT_UPLOADED_KEY,
+                new DocumentUploadEvent(List.of(tooManyRows.getId(), valid.getId()), "ORDER", UUID.randomUUID(), null,
+                        uploader, "u@example.com"));
+
+        await().atMost(Duration.ofSeconds(20)).untilAsserted(() ->
+                assertThat(orders.findBySourceDocumentId(valid.getId())).isPresent());
+        assertThat(orders.findBySourceDocumentId(tooManyRows.getId())).isEmpty();
+        assertThatThrownBy(() -> service.importOrderFromDocument(tooManyRows.getId(), uploader.toString()))
+                .isInstanceOfSatisfying(ResponseStatusException.class,
+                        e -> assertThat(e.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST));
     }
 
     @Test

@@ -3,6 +3,7 @@ package com.example.order.utils;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.Map;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
@@ -48,21 +49,39 @@ public final class XlsxFixtures {
 
     /** {@code count} order lines below a header row, each {sku, 1, 25}. */
     public static byte[] withOrderLines(int count) {
-        StringBuilder rows = new StringBuilder("<row r=\"1\"/>");
+        return withSheetData("<row r=\"1\"/>" + orderLines(count));
+    }
+
+    /** {@code count} order lines from Excel row 2 on; row 1 does not exist in the file. */
+    public static byte[] withOrderLinesButNoHeader(int count) {
+        return withSheetData(orderLines(count));
+    }
+
+    private static String orderLines(int count) {
+        StringBuilder rows = new StringBuilder();
         for (int r = 2; r <= count + 1; r++) {
             rows.append("<row r=\"").append(r).append("\"><c r=\"B").append(r)
                     .append("\" t=\"inlineStr\"><is><t>BOLT</t></is></c><c r=\"C").append(r)
                     .append("\"><v>1</v></c><c r=\"D").append(r).append("\"><v>25</v></c></row>");
         }
-        return withSheetData(rows.toString());
+        return rows.toString();
     }
 
     /** Copies the file with one zip entry replaced. */
     public static byte[] replacePart(byte[] xlsx, String name, String content) {
+        return copy(xlsx, name, content, Map.of());
+    }
+
+    /** Copies the file and appends zip entries. */
+    public static byte[] addParts(byte[] xlsx, Map<String, String> parts) {
+        return copy(xlsx, null, null, parts);
+    }
+
+    private static byte[] copy(byte[] xlsx, String name, String content, Map<String, String> added) {
         try (ZipInputStream in = new ZipInputStream(new java.io.ByteArrayInputStream(xlsx));
                 ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
             try (ZipOutputStream out = new ZipOutputStream(bytes)) {
-                boolean replaced = false;
+                boolean replaced = name == null;
                 for (ZipEntry entry = in.getNextEntry(); entry != null; entry = in.getNextEntry()) {
                     out.putNextEntry(new ZipEntry(entry.getName()));
                     if (entry.getName().equals(name)) {
@@ -71,6 +90,11 @@ public final class XlsxFixtures {
                     } else {
                         in.transferTo(out);
                     }
+                    out.closeEntry();
+                }
+                for (Map.Entry<String, String> part : added.entrySet()) {
+                    out.putNextEntry(new ZipEntry(part.getKey()));
+                    out.write(part.getValue().getBytes(StandardCharsets.UTF_8));
                     out.closeEntry();
                 }
                 if (!replaced) {

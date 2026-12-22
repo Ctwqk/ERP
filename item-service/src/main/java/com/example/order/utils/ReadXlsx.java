@@ -8,22 +8,22 @@ import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
 import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamConstants;
 import javax.xml.stream.XMLStreamException;
 import javax.xml.stream.XMLStreamReader;
+import org.apache.commons.compress.archivers.zip.ZipArchiveEntry;
+import org.apache.commons.compress.archivers.zip.ZipArchiveInputStream;
 import org.apache.poi.openxml4j.exceptions.InvalidFormatException;
 import org.apache.poi.openxml4j.opc.OPCPackage;
-import org.apache.poi.openxml4j.opc.PackagePart;
-import org.apache.poi.openxml4j.opc.internal.PackagePropertiesPart;
 import org.apache.poi.openxml4j.util.ZipSecureFile;
 import org.apache.poi.ss.usermodel.Cell;
 import org.apache.poi.ss.usermodel.Row;
 import org.apache.poi.ss.usermodel.Sheet;
 import org.apache.poi.ss.usermodel.Workbook;
-import org.apache.poi.util.XMLHelper;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 
 /**
@@ -36,26 +36,32 @@ import org.apache.poi.xssf.usermodel.XSSFWorkbook;
  * unit_price_cents are required.
  *
  * A small .xlsx can expand to gigabytes of objects, so the file size, the
- * unzipped size and the number of rows are checked before the workbook is
- * loaded, and only one workbook is held in memory at a time.
+ * unzipped size and the number of XML elements and rows are checked before POI
+ * opens the file, and only one workbook is held in memory at a time.
  */
 public class ReadXlsx {
 
     /** Largest file that is read; also the upload limit for ORDER documents. */
     public static final int MAX_FILE_BYTES = 1024 * 1024;
-    /** Rows in the whole workbook, not counting one header row. */
-    static final int MAX_ROWS = 5_000;
-    /** XML elements in the whole workbook; several times what MAX_ROWS fully populated order lines need. */
+    /** Rows in the whole workbook, not counting one header row (Excel row 1). */
+    static final int MAX_DATA_ROWS = 5_000;
+    /** XML elements in the whole file; several times what MAX_DATA_ROWS fully populated order lines need. */
     static final int MAX_XML_ELEMENTS = 250_000;
+    static final int MAX_ZIP_ENTRIES = 100;
+    static final int MAX_ENTRY_BYTES = 8 * 1024 * 1024;
+    static final int MAX_UNZIPPED_BYTES = 16 * 1024 * 1024;
+    /** Compressed size divided by unzipped size; entries up to RATIO_FREE_BYTES are exempt, as in POI. */
+    static final double MIN_INFLATE_RATIO = 0.01;
+    static final int RATIO_FREE_BYTES = 100 * 1024;
 
     private static final String SPREADSHEET_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     private static final Object PARSE_LOCK = new Object();
 
     static {
         // JVM-wide POI settings; nothing else in this service uses POI.
-        ZipSecureFile.setMaxEntrySize(8L * 1024 * 1024);
-        ZipSecureFile.setMinInflateRatio(0.01);
-        ZipSecureFile.setMaxFileCount(100);
+        ZipSecureFile.setMaxEntrySize(MAX_ENTRY_BYTES);
+        ZipSecureFile.setMinInflateRatio(MIN_INFLATE_RATIO);
+        ZipSecureFile.setMaxFileCount(MAX_ZIP_ENTRIES);
     }
 
     public static CreateOrderRequest readOrder(InputStream in) throws Exception {
@@ -66,13 +72,9 @@ public class ReadXlsx {
                 if (sheet == null) {
                     throw new IllegalArgumentException("No sheet found");
                 }
-                // assume row 0 is header
                 List<OrderItemRequest> items = new ArrayList<>();
                 Set<UUID> documentIds = new HashSet<>();
-                for (int r = 1; r <= sheet.getLastRowNum(); r++) {
-                    Row row = sheet.getRow(r);
-                    if (row == null)
-                        continue;
+                for (Row row : dataRows(sheet)) {
                     OrderItemRequest item = toItem(row);
                     if (item != null) {
                         items.add(item);
@@ -99,10 +101,7 @@ public class ReadXlsx {
                 List<OrderItemRequest> items = new ArrayList<>();
                 Set<UUID> documentIds = new HashSet<>();
                 List<ExcelOrderRow> rows = new ArrayList<>();
-                for (int r = 1; r <= sheet.getLastRowNum(); r++) {
-                    Row row = sheet.getRow(r);
-                    if (row == null)
-                        continue;
+                for (Row row : dataRows(sheet)) {
                     ExcelOrderRow parsed = toItemWithMeta(row);
                     if (parsed != null) {
                         items.add(parsed.itemRequest());
@@ -124,46 +123,135 @@ public class ReadXlsx {
         return file;
     }
 
+    /** Every row except the header, which is Excel row 1 if that row exists. */
+    static List<Row> dataRows(Sheet sheet) {
+        List<Row> rows = new ArrayList<>();
+        for (Row row : sheet) {
+            if (row.getRowNum() == 0) {
+                continue;
+            }
+            if (rows.size() == MAX_DATA_ROWS) {
+                throw tooManyRows();
+            }
+            rows.add(row);
+        }
+        return rows;
+    }
+
+    private static IllegalArgumentException tooManyRows() {
+        return new IllegalArgumentException("Spreadsheet has more than " + MAX_DATA_ROWS + " rows");
+    }
+
     private static Workbook openWorkbook(byte[] file) throws IOException, InvalidFormatException {
+        new ContentCheck().run(file);
         OPCPackage pkg = OPCPackage.open(new ByteArrayInputStream(file));
         try {
-            checkContentSize(pkg);
             return new XSSFWorkbook(pkg);
-        } catch (IOException | InvalidFormatException | RuntimeException e) {
+        } catch (IOException | RuntimeException e) {
             pkg.revert();
             throw e;
         }
     }
 
     /**
-     * Streams through every part, whatever its declared type, because loading the workbook builds an object per
-     * element.
+     * Limits what POI is going to load. It runs before {@link OPCPackage#open}, which already builds objects for the
+     * content types, relationships and document properties, and looks at every zip entry whatever its declared type.
+     * The zip stream is set up like the one POI reads from, so both see the same entries.
      */
-    private static void checkContentSize(OPCPackage pkg) throws IOException, InvalidFormatException {
-        XMLInputFactory xml = XMLHelper.newXMLInputFactory();
-        int rows = 0;
-        int elements = 0;
-        for (PackagePart part : pkg.getParts()) {
-            if (part instanceof PackagePropertiesPart) {
-                continue; // title, author etc.: already parsed by OPCPackage.open and not readable as a stream
+    private static final class ContentCheck {
+        private final XMLInputFactory xml = XMLInputFactory.newFactory();
+        private int unzippedBytes;
+        private int elements;
+        private int rows;
+        private boolean headerSeen;
+
+        ContentCheck() {
+            xml.setProperty(XMLInputFactory.SUPPORT_DTD, false);
+            xml.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
+        }
+
+        void run(byte[] file) throws IOException {
+            try (ZipArchiveInputStream zip = new ZipArchiveInputStream(new ByteArrayInputStream(file), "UTF-8", false,
+                    true)) {
+                int entries = 0;
+                for (ZipArchiveEntry entry = zip.getNextEntry(); entry != null; entry = zip.getNextEntry()) {
+                    if (++entries > MAX_ZIP_ENTRIES) {
+                        throw new IllegalArgumentException(
+                                "Spreadsheet file has more than " + MAX_ZIP_ENTRIES + " zip entries");
+                    }
+                    byte[] content = zip.readNBytes(MAX_ENTRY_BYTES + 1);
+                    unzippedBytes += content.length;
+                    if (content.length > MAX_ENTRY_BYTES || unzippedBytes > MAX_UNZIPPED_BYTES) {
+                        throw tooMuchContent();
+                    }
+                    if (content.length > RATIO_FREE_BYTES
+                            && zip.getCompressedCount() < content.length * MIN_INFLATE_RATIO) {
+                        throw new IllegalArgumentException("Spreadsheet is compressed too much: " + entry.getName());
+                    }
+                    checkEntry(entry.getName(), content);
+                }
             }
-            try (InputStream in = part.getInputStream()) {
-                XMLStreamReader reader = xml.createXMLStreamReader(in);
-                while (reader.hasNext()) {
-                    if (reader.next() != XMLStreamConstants.START_ELEMENT) {
-                        continue;
-                    }
-                    if (++elements > MAX_XML_ELEMENTS) {
-                        throw new IllegalArgumentException("Spreadsheet has too much content");
-                    }
-                    if ("row".equals(reader.getLocalName()) && SPREADSHEET_NS.equals(reader.getNamespaceURI())
-                            && ++rows > MAX_ROWS + 1) {
-                        throw new IllegalArgumentException("Spreadsheet has more than " + MAX_ROWS + " rows");
+        }
+
+        private void checkEntry(String name, byte[] content) {
+            int elementsBefore = elements;
+            try {
+                countElements(content);
+            } catch (XMLStreamException e) {
+                String lowerCaseName = name.toLowerCase(Locale.ROOT);
+                if (lowerCaseName.endsWith(".xml") || lowerCaseName.endsWith(".rels")) {
+                    throw new IllegalArgumentException("Spreadsheet contains malformed XML: " + name, e);
+                }
+                if (elements > elementsBefore) {
+                    // Not an image but almost XML, such as the VML of cell comments, which POI repairs while reading.
+                    // It cannot have more elements than '<' characters.
+                    elements = elementsBefore;
+                    for (byte b : content) {
+                        if (b == '<') {
+                            countElement();
+                        }
                     }
                 }
-            } catch (XMLStreamException e) {
-                // Not XML (an image, for example), or malformed: then loading the workbook reports it if it matters.
             }
+        }
+
+        private void countElements(byte[] content) throws XMLStreamException {
+            XMLStreamReader reader = xml.createXMLStreamReader(new ByteArrayInputStream(content));
+            boolean firstRow = true;
+            while (reader.hasNext()) {
+                int event = reader.next();
+                if (event == XMLStreamConstants.DTD) {
+                    throw new IllegalArgumentException("Spreadsheet contains a document type declaration");
+                }
+                if (event != XMLStreamConstants.START_ELEMENT) {
+                    continue;
+                }
+                countElement();
+                if ("row".equals(reader.getLocalName()) && SPREADSHEET_NS.equals(reader.getNamespaceURI())) {
+                    String number = reader.getAttributeValue(null, "r");
+                    countRow(number != null ? number.trim().equals("1") : firstRow);
+                    firstRow = false;
+                }
+            }
+        }
+
+        private void countElement() {
+            if (++elements > MAX_XML_ELEMENTS) {
+                throw tooMuchContent();
+            }
+        }
+
+        /** Only one header is free, and only if it is there: without Excel row 1 every row is a data row. */
+        private void countRow(boolean header) {
+            if (header && !headerSeen) {
+                headerSeen = true;
+            } else if (++rows > MAX_DATA_ROWS) {
+                throw tooManyRows();
+            }
+        }
+
+        private static IllegalArgumentException tooMuchContent() {
+            return new IllegalArgumentException("Spreadsheet has too much content");
         }
     }
 
