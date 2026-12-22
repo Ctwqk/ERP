@@ -53,8 +53,7 @@ public class AppUserController {
     public Page<AppUserDto> list(@RequestParam(required = false) String keyword,
             @RequestParam(required = false) Boolean active,
             @ParameterObject @PageableDefault(size = 20) Pageable pageable) {
-        requireActiveCaller();
-        return userService.searchUsers(keyword, active, pageable);
+        return userService.searchUsers(Caller.current(), keyword, active, pageable);
     }
 
     @GetMapping("/{id}")
@@ -68,8 +67,7 @@ public class AppUserController {
     @GetMapping("/by-email")
     @PreAuthorize("hasAnyRole('ADMIN', 'HR')")
     public AppUserDto getByEmail(@RequestParam String email) {
-        requireActiveCaller();
-        return userService.getUserByEmail(email);
+        return userService.getUserByEmail(Caller.current(), email);
     }
 
     @PutMapping
@@ -127,7 +125,7 @@ public class AppUserController {
         userService.deleteUser(Caller.current(), id);
     }
 
-    /** For reads. Changes check the caller in the same transaction, under a row lock. */
+    /** For reads that need no role. Everything else checks the caller in the same transaction, under a row lock. */
     private void requireActiveCaller() {
         userService.requireActive(SecurityUtils.currentUserIdOrThrow());
     }

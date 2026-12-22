@@ -59,7 +59,7 @@ public class AuthServiceImpl implements AuthService {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Account is disabled");
         }
         return new LoginResponse(jwtIssuer.issueToken(user.getId(), user.getEmail(),
-                user.getRoles().stream().map(r -> "ROLE_" + r).toList(), Instant.now()));
+                user.getRoles().stream().map(r -> "ROLE_" + r).toList()));
     }
 
     private static ResponseStatusException badCredentials() {

@@ -5,8 +5,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.stereotype.Service;
+import java.time.Clock;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -39,10 +39,12 @@ public class JwtBlacklistService {
 
     private final StringRedisTemplate redis;
     private final Duration validFromTtl;
+    private final Clock clock;
 
     public JwtBlacklistService(StringRedisTemplate redis,
-            @Value("${security.jwt.access-minutes}") long accessMinutes) {
+            @Value("${security.jwt.access-minutes}") long accessMinutes, Clock clock) {
         this.redis = redis;
+        this.clock = clock;
         Duration lifetime = Duration.ofMinutes(accessMinutes);
         this.validFromTtl = (lifetime.compareTo(MIN_VALID_FROM_TTL) > 0 ? lifetime : MIN_VALID_FROM_TTL)
                 .plus(EXPIRY_MARGIN);
@@ -68,7 +70,7 @@ public class JwtBlacklistService {
      */
     public void revokeUserTokens(UUID userId) {
         // + 1: a token issued earlier in this very millisecond is revoked as well.
-        raiseValidFrom(userId, Instant.now().toEpochMilli() + 1);
+        raiseValidFrom(userId, clock.millis() + 1);
     }
 
     void raiseValidFrom(UUID userId, long validFromMillis) {

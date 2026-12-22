@@ -10,13 +10,15 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
-import org.mockito.ArgumentCaptor;
 import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.RedisScript;
@@ -28,6 +30,7 @@ class JwtBlacklistServiceTest {
     private final UUID user = UUID.randomUUID();
     private final List<String> key = List.of("jwt:valid_from:" + user);
     private final StringRedisTemplate redis = mock(StringRedisTemplate.class);
+    private final Clock clock = Clock.fixed(Instant.ofEpochMilli(1_000_123).plusNanos(999_999), ZoneOffset.UTC);
 
     @ParameterizedTest
     @CsvSource({
@@ -35,14 +38,10 @@ class JwtBlacklistServiceTest {
             "60, 1442",
             "2880, 2882"})  // longer than the minimum: lifetime + clock skew
     void coversTokensOfThisMillisecondForLongerThanAnyTokenIsAccepted(long accessMinutes, long ttlMinutes) {
-        long before = System.currentTimeMillis();
-        new JwtBlacklistService(redis, accessMinutes).revokeUserTokens(user);
-        long after = System.currentTimeMillis();
+        new JwtBlacklistService(redis, accessMinutes, clock).revokeUserTokens(user);
 
-        ArgumentCaptor<String> validFrom = ArgumentCaptor.forClass(String.class);
-        verify(redis).execute(any(RedisScript.class), eq(key), validFrom.capture(),
+        verify(redis).execute(any(RedisScript.class), eq(key), eq("1000124"), // the next millisecond
                 eq(String.valueOf(Duration.ofMinutes(ttlMinutes).toMillis())));
-        assertThat(Long.parseLong(validFrom.getValue())).isBetween(before + 1, after + 1);
     }
 
     /** The row lock keeps logins out until the commit, so there is no write after it that could get lost. */
@@ -50,7 +49,7 @@ class JwtBlacklistServiceTest {
     void writesOnceBeforeTheCommitAndNothingAfterIt() {
         TransactionSynchronizationManager.initSynchronization();
         try {
-            new JwtBlacklistService(redis, 60).revokeUserTokens(user);
+            new JwtBlacklistService(redis, 60, clock).revokeUserTokens(user);
 
             verify(redis).execute(any(RedisScript.class), eq(key), any(), any());
             verifyNoMoreInteractions(redis);
@@ -65,7 +64,7 @@ class JwtBlacklistServiceTest {
         when(redis.execute(any(RedisScript.class), anyList(), any(), any()))
                 .thenThrow(new RedisConnectionFailureException("down"));
 
-        assertThatThrownBy(() -> new JwtBlacklistService(redis, 60).revokeUserTokens(user))
+        assertThatThrownBy(() -> new JwtBlacklistService(redis, 60, clock).revokeUserTokens(user))
                 .isInstanceOf(RedisConnectionFailureException.class);
     }
 }

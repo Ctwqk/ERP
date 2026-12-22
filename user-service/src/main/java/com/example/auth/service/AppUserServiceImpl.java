@@ -9,6 +9,7 @@ import com.example.auth.repository.AppRoleRepository;
 import com.example.auth.repository.AppUserRepository;
 import com.example.auth.repository.AppUserRoleRepository;
 import com.example.auth.security.Caller;
+import com.example.auth.service.AccountLocks.LockedAccounts;
 import java.util.List;
 import java.util.UUID;
 import org.springframework.data.domain.Page;
@@ -46,7 +47,7 @@ public class AppUserServiceImpl implements AppUserService {
         AppRole defaultRole = appRoleRepository.findByNameForShare(RoleName.USER)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR,
                         "Default role USER is missing"));
-        accountLocks.lock(caller.id(), List.of());
+        accountLocks.lock(caller.id(), List.of()).requireManager();
         if (appUserRepository.findByEmail(email).isPresent()) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "A user with this e-mail already exists");
         }
@@ -62,27 +63,27 @@ public class AppUserServiceImpl implements AppUserService {
     }
 
     @Override
-    @Transactional(readOnly = true)
-    public AppUserDto getUserByEmail(String email) {
+    public AppUserDto getUserByEmail(Caller caller, String email) {
+        accountLocks.lockForRead(caller.id()).requireManager();
         return new AppUserDto(appUserRepository.findByEmail(email)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "User not found")));
     }
 
     @Override
-    @Transactional(readOnly = true)
-    public Page<AppUserDto> searchUsers(String keyword, Boolean active, Pageable pageable) {
+    public Page<AppUserDto> searchUsers(Caller caller, String keyword, Boolean active, Pageable pageable) {
+        accountLocks.lockForRead(caller.id()).requireManager();
         return appUserRepository.search(keyword, active, pageable).map(AppUserDto::new);
     }
 
     @Override
     public void disableUser(Caller caller, UUID id) {
-        lockManaged(caller, id).setActive(false);
+        managed(lock(caller, id), id).setActive(false);
         jwtBlacklistService.revokeUserTokens(id);
     }
 
     @Override
     public void enableUser(Caller caller, UUID id) {
-        lockManaged(caller, id).setActive(true);
+        managed(lock(caller, id), id).setActive(true);
     }
 
     @Override
@@ -90,8 +91,9 @@ public class AppUserServiceImpl implements AppUserService {
         // Serializes the grant with the deletion of the role, which revokes the tokens of everyone who has it.
         AppRole role = appRoleRepository.findByIdForUpdate(roleId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Role not found"));
-        AppUser user = lockManaged(caller, userId);
-        if (role.getName() == RoleName.ADMIN && !caller.admin()) {
+        LockedAccounts locked = lock(caller, userId);
+        AppUser user = managed(locked, userId);
+        if (role.getName() == RoleName.ADMIN && !locked.callerIsAdmin()) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Only ADMIN can grant the ADMIN role");
         }
         if (!appUserRoleRepository.existsByUserIdAndRoleName(userId, role.getName())) {
@@ -101,7 +103,7 @@ public class AppUserServiceImpl implements AppUserService {
 
     @Override
     public void removeRoleFromUser(Caller caller, UUID userId, UUID roleId) {
-        AppUser user = lockManaged(caller, userId);
+        AppUser user = managed(lock(caller, userId), userId);
         user.getUserRoles().stream()
                 .filter(ur -> ur.getRole().getId().equals(roleId))
                 .findFirst()
@@ -114,7 +116,7 @@ public class AppUserServiceImpl implements AppUserService {
 
     @Override
     public void changePassword(Caller caller, String oldPassword, String newPassword) {
-        AppUser user = lock(caller, caller.id());
+        AppUser user = lock(caller, caller.id()).get(caller.id());
         if (!passwordEncoder.matches(oldPassword, user.getPasswordHash())) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Old password is incorrect");
         }
@@ -127,11 +129,12 @@ public class AppUserServiceImpl implements AppUserService {
         if (dto.getId() == null) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "User id is required");
         }
+        LockedAccounts locked = lock(caller, dto.getId());
         boolean self = dto.getId().equals(caller.id());
-        if (!self && !caller.manager()) {
+        if (!self && !locked.callerIsManager()) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "You can only edit your own account");
         }
-        AppUser user = self ? lock(caller, dto.getId()) : lockManaged(caller, dto.getId());
+        AppUser user = self ? locked.get(dto.getId()) : managed(locked, dto.getId());
         if (dto.getEmail() != null && !dto.getEmail().equalsIgnoreCase(user.getEmail())
                 && appUserRepository.findByEmail(dto.getEmail()).isPresent()) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "A user with this e-mail already exists");
@@ -142,7 +145,7 @@ public class AppUserServiceImpl implements AppUserService {
         if (dto.getEmail() != null) {
             user.setEmail(dto.getEmail());
         }
-        if (dto.getActive() != null && caller.manager()) {
+        if (dto.getActive() != null && locked.callerIsManager()) {
             user.setActive(dto.getActive());
             if (!dto.getActive()) {
                 jwtBlacklistService.revokeUserTokens(user.getId());
@@ -153,7 +156,7 @@ public class AppUserServiceImpl implements AppUserService {
 
     @Override
     public void deleteUser(Caller caller, UUID id) {
-        appUserRepository.delete(lockManaged(caller, id));
+        appUserRepository.delete(lock(caller, id).requireAdmin().get(id));
         jwtBlacklistService.revokeUserTokens(id);
     }
 
@@ -165,18 +168,14 @@ public class AppUserServiceImpl implements AppUserService {
         }
     }
 
-    private AppUser lock(Caller caller, UUID id) {
-        AppUser user = accountLocks.lock(caller.id(), List.of(id)).get(id);
-        if (user == null) {
-            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "User not found");
-        }
-        return user;
+    private LockedAccounts lock(Caller caller, UUID id) {
+        return accountLocks.lock(caller.id(), List.of(id));
     }
 
     /** HR may manage everyone except administrators; ADMIN may manage anyone. */
-    private AppUser lockManaged(Caller caller, UUID id) {
-        AppUser user = lock(caller, id);
-        if (!caller.admin() && user.getRoles().contains(RoleName.ADMIN.name())) {
+    private static AppUser managed(LockedAccounts locked, UUID id) {
+        AppUser user = locked.requireManager().get(id);
+        if (!locked.callerIsAdmin() && user.getRoles().contains(RoleName.ADMIN.name())) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Only ADMIN can manage an ADMIN account");
         }
         return user;

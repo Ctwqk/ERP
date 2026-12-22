@@ -6,6 +6,7 @@ import static org.mockito.Mockito.when;
 
 import com.example.auth.service.JwtBlacklistService;
 import com.example.common.security.TokenValidFromValidator;
+import java.time.Clock;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -20,7 +21,7 @@ class BlacklistJwtValidatorTest {
     private final StringRedisTemplate redis = mock(StringRedisTemplate.class);
     @SuppressWarnings("unchecked")
     private final ValueOperations<String, String> values = mock(ValueOperations.class);
-    private final BlacklistJwtValidator validator = new BlacklistJwtValidator(new JwtBlacklistService(redis, 60),
+    private final BlacklistJwtValidator validator = new BlacklistJwtValidator(new JwtBlacklistService(redis, 60, Clock.systemUTC()),
             new TokenValidFromValidator(redis));
     private final Jwt token = Jwt.withTokenValue("t").header("alg", "none").jti("id-1")
             .claim("uid", user.toString()).claim("iat_ms", 1000L).build();

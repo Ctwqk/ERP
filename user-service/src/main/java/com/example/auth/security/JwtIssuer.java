@@ -7,6 +7,7 @@ import com.nimbusds.jose.JWSHeader;
 import com.nimbusds.jose.crypto.RSASSASigner;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Date;
@@ -22,26 +23,26 @@ public class JwtIssuer {
     private final JwksProvider jwksProvider;
     private final String issuer;
     private final long accessMinutes;
+    private final Clock clock;
 
     public JwtIssuer(JwksProvider jwksProvider,
             @Value("${security.jwt.issuer}") String issuer,
-            @Value("${security.jwt.access-minutes}") long accessMinutes) {
+            @Value("${security.jwt.access-minutes}") long accessMinutes,
+            Clock clock) {
         this.jwksProvider = jwksProvider;
         this.issuer = issuer;
         this.accessMinutes = accessMinutes;
+        this.clock = clock;
     }
 
     public String issuer() {
         return issuer;
     }
 
+    /** Call it while the account row is locked (see login): revocation goes by the time of this call. */
     public String issueToken(UUID userId, String email, List<String> roles) {
-        return issueToken(userId, email, roles, Instant.now());
-    }
-
-    /** @param issuedAt taken while the account row is locked (see login); revocation compares against it */
-    public String issueToken(UUID userId, String email, List<String> roles, Instant issuedAt) {
         try {
+            Instant issuedAt = clock.instant();
             Instant exp = issuedAt.plus(Duration.ofMinutes(accessMinutes));
 
             JWTClaimsSet claims = new JWTClaimsSet.Builder()

@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -17,7 +18,6 @@ import com.example.auth.dto.LoginRequest;
 import com.example.auth.repository.AppUserRepository;
 import com.example.auth.repository.AppUserRepository.Credentials;
 import com.example.auth.security.JwtIssuer;
-import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -83,21 +84,16 @@ class AuthServiceImplTest {
         assertThat(failedLogin("eve@erp.test", "secret-1").getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
     }
 
+    /** A date from before the lock could be older than a revocation this login had to wait for. */
     @Test
     void tokenIsIssuedFromTheStateReadUnderTheLock() {
-        AtomicReference<Instant> locked = new AtomicReference<>();
-        when(users.findByIdForShare(eve.getId())).thenAnswer(inv -> {
-            locked.set(Instant.now());
-            return Optional.of(eve);
-        });
-        when(issuer.issueToken(eq(eve.getId()), eq("eve@erp.test"), eq(List.of()), any())).thenReturn("token");
+        when(issuer.issueToken(eve.getId(), "eve@erp.test", List.of())).thenReturn("token");
 
         assertThat(service.login(new LoginRequest("eve@erp.test", "secret-1")).accessToken()).isEqualTo("token");
 
-        // A date from before the lock could be older than a revocation this login had to wait for.
-        ArgumentCaptor<Instant> issuedAt = ArgumentCaptor.forClass(Instant.class);
-        verify(issuer).issueToken(any(), any(), any(), issuedAt.capture());
-        assertThat(issuedAt.getValue()).isAfterOrEqualTo(locked.get());
+        InOrder order = inOrder(users, issuer);
+        order.verify(users).findByIdForShare(eve.getId());
+        order.verify(issuer).issueToken(any(), any(), any());
     }
 
     @Test

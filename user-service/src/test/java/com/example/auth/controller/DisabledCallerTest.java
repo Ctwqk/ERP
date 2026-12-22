@@ -13,6 +13,7 @@ import static org.mockito.Mockito.when;
 import com.example.auth.domain.AppRole;
 import com.example.auth.domain.AppRole.RoleName;
 import com.example.auth.domain.AppUser;
+import com.example.auth.domain.AppUserRole;
 import com.example.auth.dto.AppUserDto;
 import com.example.auth.dto.ChangePasswordRequest;
 import com.example.auth.dto.CreateUserRequest;
@@ -33,6 +34,7 @@ import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DynamicTest;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestFactory;
 import org.springframework.data.domain.Pageable;
 import org.springframework.http.HttpStatus;
@@ -43,8 +45,9 @@ import org.springframework.security.oauth2.server.resource.authentication.JwtAut
 import org.springframework.web.server.ResponseStatusException;
 
 /**
- * Someone whose account is disabled or deleted cannot use any account or role endpoint, even with a token that passed
- * validation and still says ADMIN or HR. Real controllers and services on mocked repositories.
+ * Someone whose account is disabled or deleted cannot use any account or role endpoint, and someone who lost a role
+ * cannot use what the role allowed, even with a token that passed validation and still says ADMIN or HR. Real
+ * controllers and services on mocked repositories.
  */
 class DisabledCallerTest {
 
@@ -53,6 +56,7 @@ class DisabledCallerTest {
     private final AppUser me = new AppUser("Me", "me@erp.test", new BCryptPasswordEncoder(4).encode("my-password"));
     private final AppUser someone = new AppUser("Other", "other@erp.test", "x");
     private final AppRole role = new AppRole(RoleName.USER);
+    private final AppRole administrator = new AppRole(RoleName.ADMIN);
     private final AppUserRepository users = mock(AppUserRepository.class);
     private final AppRoleRepository roles = mock(AppRoleRepository.class);
     private final AppUserRoleRepository userRoles = mock(AppUserRoleRepository.class);
@@ -72,8 +76,12 @@ class DisabledCallerTest {
         role.setId(UUID.randomUUID());
         when(users.existsByIdAndActiveTrue(self)).thenReturn(false);
         when(users.findByIdForUpdate(self)).thenReturn(Optional.of(me));
+        when(users.findByIdForShare(self)).thenReturn(Optional.of(me));
         when(users.findByIdForUpdate(other)).thenReturn(Optional.of(someone));
+        administrator.setId(UUID.randomUUID());
         when(roles.findByName(any())).thenReturn(Optional.of(role));
+        when(roles.findByName(RoleName.ADMIN)).thenReturn(Optional.of(administrator));
+        when(roles.findByIdForUpdate(administrator.getId())).thenReturn(Optional.of(administrator));
         when(roles.findByNameForShare(any())).thenReturn(Optional.of(role));
         when(roles.findByIdForUpdate(role.getId())).thenReturn(Optional.of(role));
         lenient().when(userRoles.findUserIdsByRoleId(role.getId())).thenReturn(List.of(other));
@@ -109,6 +117,7 @@ class DisabledCallerTest {
         calls.put("createUser",
                 () -> userController.createUser(new CreateUserRequest("Alt", "alt@erp.test", "alt-password")));
         calls.put("assignRole self", () -> userController.assignRole(self, "USER"));
+        calls.put("assignRole ADMIN self", () -> userController.assignRole(self, "ADMIN"));
         calls.put("assignRole other", () -> userController.assignRole(other, "USER"));
         calls.put("removeRole", () -> userController.removeRole(other, role.getId()));
         calls.put("changePassword",
@@ -137,9 +146,51 @@ class DisabledCallerTest {
     Stream<DynamicTest> deletedCallerIsRejectedEverywhere() {
         return endpoints().entrySet().stream().map(e -> DynamicTest.dynamicTest(e.getKey(), () -> {
             when(users.findByIdForUpdate(self)).thenReturn(Optional.empty());
+            when(users.findByIdForShare(self)).thenReturn(Optional.empty());
             loginAs("ROLE_ADMIN");
             assertRejectedWithoutChange(e.getValue());
         }));
+    }
+
+    /** The token says ADMIN, the database says something else. */
+    private Stream<DynamicTest> rejectedWithRole(RoleName actual, List<String> calls) {
+        return calls.stream().map(name -> DynamicTest.dynamicTest(actual + " " + name, () -> {
+            me.setActive(true);
+            me.getUserRoles().clear();
+            me.addUserRole(new AppUserRole(me, new AppRole(actual)));
+            loginAs("ROLE_ADMIN");
+            ThrowingCallable call = endpoints().get(name);
+            assertThat(call).as(name).isNotNull();
+
+            assertThatThrownBy(call).isInstanceOfSatisfying(ResponseStatusException.class,
+                    e -> assertThat(e.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN));
+
+            assertThat(me.getRoles()).containsExactly(actual.name());
+            assertNothingChanged();
+        }));
+    }
+
+    @TestFactory
+    Stream<DynamicTest> rolesInTheTokenDoNotCount() {
+        return Stream.concat(
+                rejectedWithRole(RoleName.USER, List.of("list", "getByEmail", "update other", "createUser",
+                        "assignRole self", "assignRole other", "assignRole ADMIN self", "removeRole", "disableUser",
+                        "enableUser self", "enableUser other", "delete user", "delete role")),
+                rejectedWithRole(RoleName.HR, List.of("assignRole ADMIN self", "delete user", "delete role")));
+    }
+
+    @Test
+    void formerManagerCanStillEditItselfButNotItsActiveFlag() {
+        me.setActive(true);
+        loginAs("ROLE_ADMIN");
+        AppUserDto patch = patch(self);
+        patch.setActive(false);
+
+        userController.update(patch);
+
+        assertThat(me.getName()).isEqualTo("changed");
+        assertThat(me.getActive()).isTrue();
+        verifyNoInteractions(tokens);
     }
 
     private void assertRejectedWithoutChange(ThrowingCallable call) {
@@ -151,6 +202,10 @@ class DisabledCallerTest {
         assertThat(me.getActive()).isFalse();
         assertThat(me.getRoles()).isEmpty();
         assertThat(me.getPasswordHash()).isEqualTo(passwordHash);
+        assertNothingChanged();
+    }
+
+    private void assertNothingChanged() {
         assertThat(someone.getActive()).isTrue();
         assertThat(someone.getName()).isEqualTo("Other");
         assertThat(someone.getRoles()).isEmpty();

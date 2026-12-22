@@ -3,15 +3,13 @@ package com.example.auth.security;
 import java.util.UUID;
 
 /**
- * The authenticated user behind a request. The roles come from the token, so they can be outdated; whether the account
- * is still active is not known here and has to be read from the database.
- *
- * @param manager ADMIN or HR
+ * The authenticated user behind a request. Deliberately only the id: the roles in the token, and whether the account
+ * is active, can be outdated by the time a change gets its row locks, so services read both from the database (see
+ * {@link com.example.auth.service.AccountLocks}).
  */
-public record Caller(UUID id, boolean admin, boolean manager) {
+public record Caller(UUID id) {
 
     public static Caller current() {
-        return new Caller(SecurityUtils.currentUserIdOrThrow(), SecurityUtils.hasAnyRole("ADMIN"),
-                SecurityUtils.hasAnyRole("ADMIN", "HR"));
+        return new Caller(SecurityUtils.currentUserIdOrThrow());
     }
 }

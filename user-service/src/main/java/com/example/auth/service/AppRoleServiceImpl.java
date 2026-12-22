@@ -54,7 +54,7 @@ public class AppRoleServiceImpl implements AppRoleService {
         AppRole role = appRoleRepository.findByIdForUpdate(id).orElseThrow(AppRoleServiceImpl::notFound);
         // Deleting a role takes it away from everyone who has it, so their tokens must not keep granting it.
         List<UUID> holders = appUserRoleRepository.findUserIdsByRoleId(id);
-        accountLocks.lock(caller.id(), holders);
+        accountLocks.lock(caller.id(), holders).requireAdmin();
         appRoleRepository.delete(role);
         holders.forEach(jwtBlacklistService::revokeUserTokens);
     }

@@ -75,7 +75,7 @@ class AccountConcurrencyIT {
     @BeforeEach
     void setUp() throws Exception {
         admin = tokenOf(login("admin@erp.test", "admin-test-password"));
-        adminCaller = new Caller(users.findByEmail("admin@erp.test").orElseThrow().getId(), true, true);
+        adminCaller = new Caller(users.findByEmail("admin@erp.test").orElseThrow().getId());
     }
 
     @AfterEach
@@ -130,6 +130,12 @@ class AccountConcurrencyIT {
     /** Runs the change, starts the request, commits once the request is blocked by the change; returns the response. */
     private MockHttpServletResponse sendWhileUncommitted(Runnable change, Callable<MockHttpServletResponse> request)
             throws Exception {
+        return sendWhileUncommitted(change, request, () -> { });
+    }
+
+    /** @param whileBlocked runs in the same transaction as the change, after the request got blocked by the change */
+    private MockHttpServletResponse sendWhileUncommitted(Runnable change, Callable<MockHttpServletResponse> request,
+            Runnable whileBlocked) throws Exception {
         Future<MockHttpServletResponse> response = new TransactionTemplate(transactions).execute(status -> {
             change.run();
             Future<MockHttpServletResponse> pending = pool.submit(request);
@@ -138,6 +144,7 @@ class AccountConcurrencyIT {
                 return jdbc.queryForObject("select count(*) from pg_stat_activity where datname = current_database() "
                         + "and wait_event_type = 'Lock'", Integer.class) > 0;
             });
+            whileBlocked.run();
             return pending;
         });
         return response.get(20, TimeUnit.SECONDS);
@@ -182,6 +189,87 @@ class AccountConcurrencyIT {
         }
     }
 
+    private MockHttpServletRequestBuilder privileged(String action, Account self, Account other) {
+        String finance = roles.findByName(RoleName.FINANCE).orElseThrow().getId().toString();
+        String user = roles.findByName(RoleName.USER).orElseThrow().getId().toString();
+        return switch (action) {
+            case "grant itself ADMIN" -> post("/api/users/assign-role").param("userId", self.id().toString())
+                    .param("roleName", "ADMIN");
+            case "grant itself HR" -> post("/api/users/assign-role").param("userId", self.id().toString())
+                    .param("roleName", "HR");
+            case "grant ADMIN" -> post("/api/users/assign-role").param("userId", other.id().toString())
+                    .param("roleName", "ADMIN");
+            case "remove role" -> post("/api/users/remove-role").param("userId", other.id().toString())
+                    .param("roleId", user);
+            case "delete role" -> delete("/api/roles/{id}", finance);
+            case "delete user" -> delete("/api/users/{id}", other.id());
+            case "disable" -> post("/api/users/disableUser").param("userId", other.id().toString());
+            case "enable" -> post("/api/users/enableUser").param("userId", other.id().toString());
+            case "update" -> put("/api/users").contentType(MediaType.APPLICATION_JSON)
+                    .content("{\"id\":\"%s\",\"name\":\"changed\",\"active\":false}".formatted(other.id()));
+            case "create" -> post("/api/users/createUser").contentType(MediaType.APPLICATION_JSON)
+                    .content("{\"name\":\"New\",\"email\":\"new-%s\",\"password\":\"new-password-1\"}"
+                            .formatted(other.email()));
+            case "list" -> get("/api/users");
+            case "get by email" -> get("/api/users/by-email").param("email", other.email());
+            default -> throw new IllegalArgumentException(action);
+        };
+    }
+
+    private List<String> rolesOf(Account account) {
+        return jdbc.queryForList("select r.name from app_user_roles ur join app_roles r on r.id = ur.role_id "
+                + "where ur.user_id = ? order by r.name", String.class, account.id());
+    }
+
+    /**
+     * Administrator A's request has passed token validation and the role check of the controller and waits for A's
+     * account, which another administrator has locked and now takes the ADMIN role from.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"grant itself ADMIN", "grant itself HR", "grant ADMIN", "remove role", "delete role",
+            "delete user", "disable", "enable", "update", "create", "list", "get by email"})
+    void requestThatWaitsWhileItsAdministratorIsDemotedIsRejected(String action) throws Exception {
+        Account a = account(RoleName.USER, RoleName.ADMIN);
+        Account b = account(RoleName.ADMIN);
+        Account other = account(RoleName.USER);
+        String token = tokenOf(login(a.email(), PASSWORD));
+        UUID adminRole = roles.findByName(RoleName.ADMIN).orElseThrow().getId();
+        MockHttpServletRequestBuilder request = privileged(action, a, other);
+        long accounts = users.count();
+
+        MockHttpServletResponse response = sendWhileUncommitted(
+                () -> jdbc.queryForList("select id from app_user where id = ? for update", a.id()),
+                () -> send(token, request),
+                () -> service.removeRoleFromUser(new Caller(b.id()), a.id(), adminRole));
+
+        assertThat(response.getStatus()).isEqualTo(403); // 401 would mean that it had not passed token validation
+        assertThat(response.getContentAsString())
+                .containsAnyOf("Only ADMIN", "You can only edit your own account").doesNotContain(other.email());
+        assertThat(rolesOf(a)).containsExactly("USER");
+        assertThat(rolesOf(other)).containsExactly("USER");
+        assertThat(active(other)).isTrue();
+        assertThat(users.findById(other.id()).orElseThrow().getName()).isEqualTo("Test");
+        assertThat(users.count()).isEqualTo(accounts);
+        assertThat(roles.findByName(RoleName.FINANCE)).isPresent();
+        assertThat(redis.hasKey("jwt:valid_from:" + other.id())).isFalse();
+        assertThat(me(token)).isEqualTo(401);
+    }
+
+    /** The same requests succeed if the administrator keeps the role, so it is the demotion that rejects them. */
+    @ParameterizedTest
+    @ValueSource(strings = {"grant itself ADMIN", "delete role", "list"})
+    void requestThatWaitsForAnUnrelatedChangeSucceeds(String action) throws Exception {
+        Account a = account(RoleName.ADMIN);
+        String token = tokenOf(login(a.email(), PASSWORD));
+        MockHttpServletRequestBuilder request = privileged(action, a, a);
+
+        MockHttpServletResponse response = sendWhileUncommitted(
+                () -> jdbc.update("update app_user set name = 'Ada' where id = ?", a.id()), () -> send(token, request));
+
+        assertThat(response.getStatus()).isIn(200, 204);
+        assertThat(rolesOf(a)).containsExactly("ADMIN");
+    }
+
     @RepeatedTest(10)
     void whenTwoAdministratorsDisableEachOtherOnlyOneSucceeds() throws Exception {
         Account a = account(RoleName.ADMIN);
@@ -211,7 +299,7 @@ class AccountConcurrencyIT {
                 () -> login(lea.email(), PASSWORD)).getStatus()).isEqualTo(403);
 
         Account max = account(RoleName.USER);
-        Caller self = new Caller(max.id(), false, false);
+        Caller self = new Caller(max.id());
         assertThat(sendWhileUncommitted(() -> service.changePassword(self, PASSWORD, "new-password-1"),
                 () -> login(max.email(), PASSWORD)).getStatus()).isEqualTo(401);
         assertThat(me(tokenOf(login(max.email(), "new-password-1")))).isEqualTo(200);

@@ -46,9 +46,10 @@ class AccountRevocationTest {
 
     private final PasswordEncoder encoder = new BCryptPasswordEncoder(4);
     private final UUID id = UUID.randomUUID();
-    private final Caller admin = new Caller(UUID.randomUUID(), true, true);
-    private final Caller self = new Caller(id, false, false);
+    private final Caller admin = new Caller(UUID.randomUUID());
+    private final Caller self = new Caller(id);
     private final AppRole hr = new AppRole(RoleName.HR);
+    private final AppUser administrator = new AppUser("Ada", "admin@erp.test", "x");
     private AppUser user;
     private AppUserServiceImpl service;
 
@@ -59,8 +60,8 @@ class AccountRevocationTest {
         user.setId(id);
         hr.setId(UUID.randomUUID());
         user.addUserRole(new AppUserRole(user, hr));
-        AppUser administrator = new AppUser("Ada", "admin@erp.test", "x");
         administrator.setId(admin.id());
+        administrator.addUserRole(new AppUserRole(administrator, new AppRole(RoleName.ADMIN)));
         lenient().when(users.findByIdForUpdate(id)).thenReturn(Optional.of(user));
         lenient().when(users.findByIdForUpdate(admin.id())).thenReturn(Optional.of(administrator));
     }
@@ -90,7 +91,8 @@ class AccountRevocationTest {
     void disablingThroughAnUpdateRevokesButOtherUpdatesDoNot() {
         service.updateUser(admin, patch(null));
         service.updateUser(admin, patch(true));
-        service.updateUser(self, patch(false)); // not allowed to change the flag, so it stays active
+        user.getUserRoles().clear();
+        service.updateUser(self, patch(false)); // not a manager, so the flag stays as it is
         assertThat(user.getActive()).isTrue();
         verifyNoInteractions(tokens);
 
@@ -187,14 +189,18 @@ class AccountRevocationTest {
 
     @Test
     void hrCannotManageAdministratorsOrGrantAdmin() {
-        AppRole administrator = new AppRole(RoleName.ADMIN);
-        administrator.setId(UUID.randomUUID());
-        Caller hrCaller = new Caller(admin.id(), false, true);
-        when(roles.findByIdForUpdate(administrator.getId())).thenReturn(Optional.of(administrator));
+        AppRole adminRole = new AppRole(RoleName.ADMIN);
+        adminRole.setId(UUID.randomUUID());
+        AppUser other = new AppUser("Hugo", "hugo@erp.test", "x");
+        other.setId(UUID.randomUUID());
+        other.addUserRole(new AppUserRole(other, hr));
+        Caller hrCaller = new Caller(other.getId());
+        when(users.findByIdForUpdate(other.getId())).thenReturn(Optional.of(other));
+        when(roles.findByIdForUpdate(adminRole.getId())).thenReturn(Optional.of(adminRole));
 
-        assertThatThrownBy(() -> service.assignRoleToUser(hrCaller, id, administrator.getId()))
+        assertThatThrownBy(() -> service.assignRoleToUser(hrCaller, id, adminRole.getId()))
                 .satisfies(t -> assertStatus(t, HttpStatus.FORBIDDEN));
-        user.addUserRole(new AppUserRole(user, administrator));
+        user.addUserRole(new AppUserRole(user, adminRole));
         assertThatThrownBy(() -> service.disableUser(hrCaller, id)).satisfies(t -> assertStatus(t, HttpStatus.FORBIDDEN));
         assertThatThrownBy(() -> service.updateUser(hrCaller, patch(false)))
                 .satisfies(t -> assertStatus(t, HttpStatus.FORBIDDEN));

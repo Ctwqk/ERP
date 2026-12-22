@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.nimbusds.jose.jwk.JWKSet;
 import java.nio.file.Path;
 import java.security.interfaces.RSAPublicKey;
+import java.time.Clock;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
@@ -21,6 +22,7 @@ import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
 class JwtIssuerTest {
 
     private static final String ISSUER = "http://auth-service:8080";
+    private static final Clock CLOCK = Clock.systemUTC();
 
     private static JwtDecoder decoderFor(JwksProvider keys, String expectedIssuer) throws Exception {
         RSAPublicKey pub = keys.jwkSet().getKeys().get(0).toRSAKey().toRSAPublicKey();
@@ -32,7 +34,7 @@ class JwtIssuerTest {
     @Test
     void issuedTokenCarriesIdentityClaimsAndVerifiesAgainstPublishedKey() throws Exception {
         JwksProvider keys = new JwksProvider(new AuthKeyStoreProps(null, null, "auth-rsa", null));
-        JwtIssuer issuer = new JwtIssuer(keys, ISSUER, 30);
+        JwtIssuer issuer = new JwtIssuer(keys, ISSUER, 30, CLOCK);
         UUID uid = UUID.randomUUID();
 
         String token = issuer.issueToken(uid, "eve@example.com", List.of("ROLE_ADMIN", "ROLE_USER"));
@@ -64,8 +66,8 @@ class JwtIssuerTest {
     void tokenFromAnotherIssuerOrKeyIsRejected() throws Exception {
         JwksProvider ours = new JwksProvider(new AuthKeyStoreProps(null, null, "auth-rsa", null));
         JwksProvider foreign = new JwksProvider(new AuthKeyStoreProps(null, null, "auth-rsa", null));
-        String forged = new JwtIssuer(foreign, ISSUER, 30).issueToken(UUID.randomUUID(), "x@y.z", List.of());
-        String wrongIssuer = new JwtIssuer(ours, "http://evil", 30).issueToken(UUID.randomUUID(), "x@y.z", List.of());
+        String forged = new JwtIssuer(foreign, ISSUER, 30, CLOCK).issueToken(UUID.randomUUID(), "x@y.z", List.of());
+        String wrongIssuer = new JwtIssuer(ours, "http://evil", 30, CLOCK).issueToken(UUID.randomUUID(), "x@y.z", List.of());
 
         assertThatThrownBy(() -> decoderFor(ours, ISSUER).decode(forged)).isInstanceOf(Exception.class);
         assertThatThrownBy(() -> decoderFor(ours, ISSUER).decode(wrongIssuer)).isInstanceOf(Exception.class);
@@ -74,7 +76,7 @@ class JwtIssuerTest {
     @Test
     void expiredTokenIsRejected() throws Exception {
         JwksProvider keys = new JwksProvider(new AuthKeyStoreProps(null, null, "auth-rsa", null));
-        String expired = new JwtIssuer(keys, ISSUER, -5).issueToken(UUID.randomUUID(), "x@y.z", List.of());
+        String expired = new JwtIssuer(keys, ISSUER, -5, CLOCK).issueToken(UUID.randomUUID(), "x@y.z", List.of());
 
         assertThatThrownBy(() -> decoderFor(keys, ISSUER).decode(expired)).isInstanceOf(Exception.class);
     }
@@ -97,7 +99,7 @@ class JwtIssuerTest {
 
         assertThat(first.signingKey().getKeyID()).isEqualTo("auth-rsa");
         assertThat(second.jwkSet().toString()).isEqualTo(first.jwkSet().toString());
-        String token = new JwtIssuer(first, ISSUER, 5).issueToken(UUID.randomUUID(), "x@y.z", List.of());
+        String token = new JwtIssuer(first, ISSUER, 5, CLOCK).issueToken(UUID.randomUUID(), "x@y.z", List.of());
         assertThat(decoderFor(second, ISSUER).decode(token).getSubject()).isEqualTo("x@y.z");
     }
 
