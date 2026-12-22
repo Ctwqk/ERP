@@ -1,5 +1,6 @@
 package com.example.auth.security;
 
+import com.example.common.security.JwtUsers;
 import com.nimbusds.jose.JOSEObjectType;
 import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.JWSHeader;
@@ -35,16 +36,21 @@ public class JwtIssuer {
     }
 
     public String issueToken(UUID userId, String email, List<String> roles) {
+        return issueToken(userId, email, roles, Instant.now());
+    }
+
+    /** @param issuedAt when the account state behind this token was read; revocation compares against it */
+    public String issueToken(UUID userId, String email, List<String> roles, Instant issuedAt) {
         try {
-            Instant now = Instant.now();
-            Instant exp = now.plus(Duration.ofMinutes(accessMinutes));
+            Instant exp = issuedAt.plus(Duration.ofMinutes(accessMinutes));
 
             JWTClaimsSet claims = new JWTClaimsSet.Builder()
                     .issuer(issuer)
                     .subject(email)
                     .claim("uid", userId.toString())
                     .claim("roles", roles) // ["ROLE_ADMIN", ...]
-                    .issueTime(Date.from(now))
+                    .issueTime(Date.from(issuedAt))
+                    .claim(JwtUsers.ISSUED_AT_MILLIS_CLAIM, issuedAt.toEpochMilli())
                     .expirationTime(Date.from(exp))
                     .jwtID(UUID.randomUUID().toString())
                     .build();

@@ -25,6 +25,8 @@ x-service-env: &service-env
   # every service validates tokens against user-service's published keys
   JWT_JWK_SET_URI: http://auth-service:8080/.well-known/jwks.json
   JWT_ISSUER: http://auth-service:8080
+  # ... and against the revocation timestamps user-service keeps in Redis
+  SPRING_DATA_REDIS_HOST: redis
 
 services:
   postgres:
@@ -126,7 +128,6 @@ services:
     environment:
       <<: *service-env
       SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/authdb
-      SPRING_DATA_REDIS_HOST: redis
       ERP_ADMIN_EMAIL: ${ERP_ADMIN_EMAIL:?copy .env.example to .env}
       ERP_ADMIN_PASSWORD: ${ERP_ADMIN_PASSWORD:?copy .env.example to .env}
       AUTH_KEYSTORE_LOCATION: ${AUTH_KEYSTORE_LOCATION:-}
@@ -148,6 +149,7 @@ services:
       postgres: {condition: service_healthy}
       rabbitmq: {condition: service_healthy}
       minio: {condition: service_healthy}
+      redis: {condition: service_healthy}
       auth-service: {condition: service_healthy}
     environment:
       <<: *service-env
@@ -172,6 +174,7 @@ services:
         SERVICE: inventory-service
     depends_on:
       postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
       auth-service: {condition: service_healthy}
     environment:
       <<: *service-env
@@ -190,6 +193,7 @@ services:
     depends_on:
       postgres: {condition: service_healthy}
       rabbitmq: {condition: service_healthy}
+      redis: {condition: service_healthy}
       auth-service: {condition: service_healthy}
     environment:
       <<: *service-env
@@ -211,6 +215,7 @@ services:
     depends_on:
       postgres: {condition: service_healthy}
       rabbitmq: {condition: service_healthy}
+      redis: {condition: service_healthy}
       auth-service: {condition: service_healthy}
     environment:
       <<: *service-env

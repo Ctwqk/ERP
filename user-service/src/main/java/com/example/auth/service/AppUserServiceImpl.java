@@ -25,13 +25,16 @@ public class AppUserServiceImpl implements AppUserService {
     private final AppUserRoleRepository appUserRoleRepository;
     private final PasswordEncoder passwordEncoder;
     private final AppRoleRepository appRoleRepository;
+    private final JwtBlacklistService jwtBlacklistService;
 
     public AppUserServiceImpl(AppUserRepository appUserRepository, AppUserRoleRepository appUserRoleRepository,
-            PasswordEncoder passwordEncoder, AppRoleRepository appRoleRepository) {
+            PasswordEncoder passwordEncoder, AppRoleRepository appRoleRepository,
+            JwtBlacklistService jwtBlacklistService) {
         this.appUserRepository = appUserRepository;
         this.appUserRoleRepository = appUserRoleRepository;
         this.passwordEncoder = passwordEncoder;
         this.appRoleRepository = appRoleRepository;
+        this.jwtBlacklistService = jwtBlacklistService;
     }
 
     @Override
@@ -69,6 +72,7 @@ public class AppUserServiceImpl implements AppUserService {
     @Override
     public void disableUser(UUID id) {
         find(id).setActive(false);
+        jwtBlacklistService.revokeUserTokens(id);
     }
 
     @Override
@@ -96,6 +100,7 @@ public class AppUserServiceImpl implements AppUserService {
                         () -> {
                             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "User does not have this role");
                         });
+        jwtBlacklistService.revokeUserTokens(userId);
     }
 
     @Override
@@ -105,6 +110,7 @@ public class AppUserServiceImpl implements AppUserService {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Old password is incorrect");
         }
         user.setPasswordHash(passwordEncoder.encode(newPassword));
+        jwtBlacklistService.revokeUserTokens(userId);
     }
 
     @Override
@@ -125,6 +131,9 @@ public class AppUserServiceImpl implements AppUserService {
         }
         if (dto.getActive() != null && allowActiveChange) {
             user.setActive(dto.getActive());
+            if (!dto.getActive()) {
+                jwtBlacklistService.revokeUserTokens(user.getId());
+            }
         }
         return new AppUserDto(user);
     }
@@ -132,6 +141,15 @@ public class AppUserServiceImpl implements AppUserService {
     @Override
     public void deleteUser(UUID id) {
         appUserRepository.delete(find(id));
+        jwtBlacklistService.revokeUserTokens(id);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public void requireActive(UUID id) {
+        if (!appUserRepository.findById(id).map(AppUser::getActive).orElse(false)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Your account is disabled");
+        }
     }
 
     private AppUser find(UUID id) {

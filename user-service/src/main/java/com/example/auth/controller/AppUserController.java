@@ -82,6 +82,7 @@ public class AppUserController {
         if (!self && !manager) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "You can only edit your own account");
         }
+        requireActiveCaller();
         if (!self) {
             assertHrMayManage(dto.getId());
         }
@@ -93,6 +94,7 @@ public class AppUserController {
     @PreAuthorize("hasAnyRole('ADMIN', 'HR')")
     @Operation(summary = "Create an account with the default USER role")
     public AppUserDto createUser(@Valid @RequestBody CreateUserRequest request) {
+        requireActiveCaller();
         return userService.createUser(request.name(), request.email(), request.password());
     }
 
@@ -100,6 +102,7 @@ public class AppUserController {
     @PreAuthorize("hasAnyRole('ADMIN', 'HR')")
     @Operation(summary = "Grant a role", description = "HR cannot grant ADMIN.")
     public void assignRole(@RequestParam UUID userId, @RequestParam String roleName) {
+        requireActiveCaller();
         var role = roleService.getRoleByName(roleName);
         if (!SecurityUtils.hasAnyRole("ADMIN") && RoleName.ADMIN.name().equals(role.getName())) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Only ADMIN can grant the ADMIN role");
@@ -111,12 +114,15 @@ public class AppUserController {
     @PostMapping("/remove-role")
     @PreAuthorize("hasAnyRole('ADMIN', 'HR')")
     public void removeRole(@RequestParam UUID userId, @RequestParam UUID roleId) {
+        requireActiveCaller();
         assertHrMayManage(userId);
         userService.removeRoleFromUser(userId, roleId);
     }
 
     @PostMapping("/change-password")
     @ResponseStatus(HttpStatus.NO_CONTENT)
+    @Operation(summary = "Change the caller's password",
+            description = "Revokes all of the caller's tokens, including the presented one; log in again afterwards.")
     public void changePassword(@Valid @RequestBody ChangePasswordRequest request) {
         userService.changePassword(SecurityUtils.currentUserIdOrThrow(), request.oldPassword(),
                 request.newPassword());
@@ -125,6 +131,7 @@ public class AppUserController {
     @PostMapping("/disableUser")
     @PreAuthorize("hasAnyRole('ADMIN', 'HR')")
     public void disableUser(@RequestParam UUID userId) {
+        requireActiveCaller();
         assertHrMayManage(userId);
         userService.disableUser(userId);
     }
@@ -132,6 +139,7 @@ public class AppUserController {
     @PostMapping("/enableUser")
     @PreAuthorize("hasAnyRole('ADMIN', 'HR')")
     public void enableUser(@RequestParam UUID userId) {
+        requireActiveCaller();
         assertHrMayManage(userId);
         userService.enableUser(userId);
     }
@@ -140,7 +148,13 @@ public class AppUserController {
     @ResponseStatus(HttpStatus.NO_CONTENT)
     @PreAuthorize("hasRole('ADMIN')")
     public void delete(@PathVariable UUID id) {
+        requireActiveCaller();
         userService.deleteUser(id);
+    }
+
+    /** Roles come from the token; a disabled manager must not use them, least of all to re-enable or promote itself. */
+    private void requireActiveCaller() {
+        userService.requireActive(SecurityUtils.currentUserIdOrThrow());
     }
 
     /** HR may manage everyone except administrators; ADMIN may manage anyone. */

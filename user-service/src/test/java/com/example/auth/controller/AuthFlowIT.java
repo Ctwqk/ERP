@@ -1,10 +1,12 @@
 package com.example.auth.controller;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.hamcrest.Matchers.containsString;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -21,11 +23,12 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 
-/** End-to-end auth behaviour on PostgreSQL + Redis: bootstrap admin, login, JWKS, role rules, logout. */
+/** End-to-end auth behaviour on PostgreSQL + Redis: bootstrap admin, login, JWKS, role rules, logout, revocation. */
 @SpringBootTest(properties = {
         "erp.bootstrap.admin.email=admin@erp.test",
         "erp.bootstrap.admin.password=admin-test-password"
@@ -38,6 +41,7 @@ class AuthFlowIT {
     private static final String ADMIN_PASSWORD = "admin-test-password";
 
     @Autowired MockMvc mvc;
+    @Autowired StringRedisTemplate redis;
 
     private ResultActions login(String email, String password) throws Exception {
         return mvc.perform(post("/auth/login").contentType(MediaType.APPLICATION_JSON)
@@ -217,5 +221,115 @@ class AuthFlowIT {
         String again = token("erin@erp.test", "erin-password-1");
         mvc.perform(get("/api/users/me").header("Authorization", bearer(again))).andExpect(status().isOk());
         mvc.perform(post("/auth/logout")).andExpect(status().isUnauthorized());
+    }
+
+    private ResultActions me(String token) throws Exception {
+        return mvc.perform(get("/api/users/me").header("Authorization", bearer(token)));
+    }
+
+    private ResultActions manage(String token, String action, String userId) throws Exception {
+        return mvc.perform(post("/api/users/" + action).param("userId", userId).header("Authorization", bearer(token)));
+    }
+
+    private String roleId(String token, String name) throws Exception {
+        return JsonPath.read(mvc.perform(get("/api/roles/by-name/{name}", name).header("Authorization", bearer(token)))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(), "$.id");
+    }
+
+    @Test
+    @Order(7)
+    void disablingOrDeletingAnAccountRevokesItsTokensImmediately() throws Exception {
+        String admin = token("admin@erp.test", ADMIN_PASSWORD);
+        String finnId = createUser(admin, "Finn", "finn@erp.test", "finn-password-1");
+        String finn = token("finn@erp.test", "finn-password-1");
+        me(finn).andExpect(status().isOk());
+
+        manage(admin, "disableUser", finnId).andExpect(status().isOk());
+        me(finn).andExpect(status().isUnauthorized())
+                .andExpect(header().string("WWW-Authenticate", containsString("invalid_token")));
+
+        // enabling the account again does not bring old tokens back
+        manage(admin, "enableUser", finnId).andExpect(status().isOk());
+        me(finn).andExpect(status().isUnauthorized());
+        String second = token("finn@erp.test", "finn-password-1");
+        me(second).andExpect(status().isOk());
+
+        mvc.perform(put("/api/users").header("Authorization", bearer(admin)).contentType(MediaType.APPLICATION_JSON)
+                .content("{\"id\":\"%s\",\"active\":false}".formatted(finnId))).andExpect(status().isOk());
+        me(second).andExpect(status().isUnauthorized());
+
+        manage(admin, "enableUser", finnId).andExpect(status().isOk());
+        String third = token("finn@erp.test", "finn-password-1");
+        me(third).andExpect(status().isOk());
+        mvc.perform(delete("/api/users/{id}", finnId).header("Authorization", bearer(admin)))
+                .andExpect(status().isNoContent());
+        me(third).andExpect(status().isUnauthorized());
+        me(admin).andExpect(status().isOk());
+    }
+
+    @Test
+    @Order(8)
+    void passwordChangeRevokesOldTokensButNotTheNextLogin() throws Exception {
+        String admin = token("admin@erp.test", ADMIN_PASSWORD);
+        createUser(admin, "Gina", "gina@erp.test", "gina-password-1");
+        String stolen = token("gina@erp.test", "gina-password-1");
+        String current = token("gina@erp.test", "gina-password-1");
+
+        mvc.perform(post("/api/users/change-password").header("Authorization", bearer(current))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"oldPassword\":\"gina-password-1\",\"newPassword\":\"gina-password-2\"}"))
+                .andExpect(status().isNoContent());
+
+        me(stolen).andExpect(status().isUnauthorized());
+        me(current).andExpect(status().isUnauthorized());
+        me(token("gina@erp.test", "gina-password-2")).andExpect(status().isOk()); // usually within the same second
+    }
+
+    @Test
+    @Order(9)
+    void losingARoleRevokesTokensThatStillCarryIt() throws Exception {
+        String admin = token("admin@erp.test", ADMIN_PASSWORD);
+        String ivyId = createUser(admin, "Ivy", "ivy@erp.test", "ivy-password-1");
+        mvc.perform(post("/api/users/assign-role").param("userId", ivyId).param("roleName", "HR")
+                .header("Authorization", bearer(admin))).andExpect(status().isOk());
+        String hr = token("ivy@erp.test", "ivy-password-1");
+        mvc.perform(get("/api/users").header("Authorization", bearer(hr))).andExpect(status().isOk());
+
+        mvc.perform(post("/api/users/remove-role").param("userId", ivyId).param("roleId", roleId(admin, "HR"))
+                .header("Authorization", bearer(admin))).andExpect(status().isOk());
+        mvc.perform(get("/api/users").header("Authorization", bearer(hr))).andExpect(status().isUnauthorized());
+        mvc.perform(get("/api/users").header("Authorization", bearer(token("ivy@erp.test", "ivy-password-1"))))
+                .andExpect(status().isForbidden());
+
+        // deleting a role takes it away from everyone who has it
+        mvc.perform(post("/api/users/assign-role").param("userId", ivyId).param("roleName", "GUEST")
+                .header("Authorization", bearer(admin))).andExpect(status().isOk());
+        String guest = token("ivy@erp.test", "ivy-password-1");
+        mvc.perform(delete("/api/roles/{id}", roleId(admin, "GUEST")).header("Authorization", bearer(admin)))
+                .andExpect(status().isNoContent());
+        me(guest).andExpect(status().isUnauthorized());
+        me(token("ivy@erp.test", "ivy-password-1")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.roles.length()").value(1));
+        me(admin).andExpect(status().isOk());
+    }
+
+    @Test
+    @Order(10)
+    void disabledManagerCannotReactivateOrPromoteItselfEvenIfTheRevocationIsLost() throws Exception {
+        String admin = token("admin@erp.test", ADMIN_PASSWORD);
+        String jackId = createUser(admin, "Jack", "jack@erp.test", "jack-password-1");
+        mvc.perform(post("/api/users/assign-role").param("userId", jackId).param("roleName", "HR")
+                .header("Authorization", bearer(admin))).andExpect(status().isOk());
+        String jack = token("jack@erp.test", "jack-password-1");
+        manage(admin, "disableUser", jackId).andExpect(status().isOk());
+        manage(jack, "enableUser", jackId).andExpect(status().isUnauthorized());
+
+        assertThat(redis.delete("jwt:valid_from:" + jackId)).isTrue(); // e.g. Redis restarted without its data
+        manage(jack, "enableUser", jackId).andExpect(status().isForbidden());
+        mvc.perform(post("/api/users/assign-role").param("userId", jackId).param("roleName", "MANAGER")
+                .header("Authorization", bearer(jack))).andExpect(status().isForbidden());
+        mvc.perform(put("/api/users").header("Authorization", bearer(jack)).contentType(MediaType.APPLICATION_JSON)
+                .content("{\"id\":\"%s\",\"active\":true}".formatted(jackId))).andExpect(status().isForbidden());
+        login("jack@erp.test", "jack-password-1").andExpect(status().isForbidden());
     }
 }

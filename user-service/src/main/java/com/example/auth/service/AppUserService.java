@@ -28,4 +28,7 @@ public interface AppUserService {
     AppUserDto updateUser(AppUserDto user, boolean allowActiveChange);
 
     void deleteUser(UUID id);
+
+    /** Fails with 403 unless the account exists and is active right now, whatever the caller's token says. */
+    void requireActive(UUID id);
 }

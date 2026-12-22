@@ -7,6 +7,7 @@ import com.nimbusds.jose.jwk.JWKSet;
 import java.nio.file.Path;
 import java.security.interfaces.RSAPublicKey;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -42,6 +43,8 @@ class JwtIssuerTest {
         assertThat(jwt.getClaimAsString("uid")).isEqualTo(uid.toString());
         assertThat(jwt.getClaimAsStringList("roles")).containsExactly("ROLE_ADMIN", "ROLE_USER");
         assertThat(jwt.getId()).isNotBlank();
+        assertThat(Instant.ofEpochMilli(jwt.<Long>getClaim("iat_ms")).truncatedTo(ChronoUnit.SECONDS))
+                .isEqualTo(jwt.getIssuedAt());
         assertThat(jwt.getExpiresAt()).isBetween(Instant.now().plusSeconds(29 * 60), Instant.now().plusSeconds(31 * 60));
         assertThat(jwt.getHeaders()).containsEntry("kid", keys.signingKey().getKeyID());
     }

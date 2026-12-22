@@ -7,12 +7,14 @@ import org.springframework.security.oauth2.jwt.Jwt;
 /**
  * Helpers to read the caller identity from the access token issued by user-service.
  *
- * <p>Token layout: {@code sub} = user e-mail, {@code uid} = user UUID, {@code roles} = {@code ROLE_*} names.
+ * <p>Token layout: {@code sub} = user e-mail, {@code uid} = user UUID, {@code roles} = {@code ROLE_*} names,
+ * {@code iat_ms} = issue time in epoch milliseconds.
  */
 public final class JwtUsers {
 
     public static final String USER_ID_CLAIM = "uid";
     public static final String ROLES_CLAIM = "roles";
+    public static final String ISSUED_AT_MILLIS_CLAIM = "iat_ms";
 
     private JwtUsers() {
     }

@@ -3,6 +3,7 @@ package com.example.auth.service;
 import com.example.auth.domain.AppRole.RoleName;
 import com.example.auth.dto.AppRoleDto;
 import com.example.auth.repository.AppRoleRepository;
+import com.example.auth.repository.AppUserRoleRepository;
 import java.util.List;
 import java.util.UUID;
 import org.springframework.http.HttpStatus;
@@ -15,9 +16,14 @@ import org.springframework.web.server.ResponseStatusException;
 public class AppRoleServiceImpl implements AppRoleService {
 
     private final AppRoleRepository appRoleRepository;
+    private final AppUserRoleRepository appUserRoleRepository;
+    private final JwtBlacklistService jwtBlacklistService;
 
-    public AppRoleServiceImpl(AppRoleRepository appRoleRepository) {
+    public AppRoleServiceImpl(AppRoleRepository appRoleRepository, AppUserRoleRepository appUserRoleRepository,
+            JwtBlacklistService jwtBlacklistService) {
         this.appRoleRepository = appRoleRepository;
+        this.appUserRoleRepository = appUserRoleRepository;
+        this.jwtBlacklistService = jwtBlacklistService;
     }
 
     @Override
@@ -43,7 +49,10 @@ public class AppRoleServiceImpl implements AppRoleService {
         if (!appRoleRepository.existsById(id)) {
             throw notFound();
         }
+        // Deleting a role takes it away from everyone who has it, so their tokens must not keep granting it.
+        List<UUID> holders = appUserRoleRepository.findAllByRoleId(id).stream().map(ur -> ur.getUser().getId()).toList();
         appRoleRepository.deleteById(id);
+        holders.forEach(jwtBlacklistService::revokeUserTokens);
     }
 
     private static RoleName parse(String name) {

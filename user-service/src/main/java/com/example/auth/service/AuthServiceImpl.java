@@ -7,6 +7,7 @@ import com.example.auth.repository.AppUserRepository;
 import com.example.auth.security.JwtIssuer;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.UUID;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.oauth2.jwt.Jwt;
@@ -23,6 +24,7 @@ public class AuthServiceImpl implements AuthService {
     private final JwtIssuer jwtIssuer;
     private final JwtBlacklistService jwtBlacklistService;
     private final JwtDecoder jwtDecoder;
+    private final String unknownUserPasswordHash;
 
     public AuthServiceImpl(AppUserRepository appUserRepository, PasswordEncoder passwordEncoder, JwtIssuer jwtIssuer,
             JwtBlacklistService jwtBlacklistService, JwtDecoder jwtDecoder) {
@@ -31,20 +33,29 @@ public class AuthServiceImpl implements AuthService {
         this.jwtIssuer = jwtIssuer;
         this.jwtBlacklistService = jwtBlacklistService;
         this.jwtDecoder = jwtDecoder;
+        // Made with the real encoder so that checking it costs exactly as much as checking a real user's hash.
+        this.unknownUserPasswordHash = passwordEncoder.encode(UUID.randomUUID().toString());
     }
 
     @Override
     @Transactional(readOnly = true)
     public LoginResponse login(LoginRequest request) {
-        // Same answer for "no such user" and "wrong password" so the endpoint does not reveal which e-mails exist.
-        AppUser user = appUserRepository.findByEmail(request.email())
-                .filter(u -> passwordEncoder.matches(request.password(), u.getPasswordHash()))
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Bad credentials"));
+        // Taken before the account is read: if the account changes from here on, the token counts as issued before
+        // the change and is revoked with the older ones.
+        Instant issuedAt = Instant.now();
+        AppUser user = appUserRepository.findByEmail(request.email()).orElse(null);
+        // Same answer and same hashing work for "no such user" and "wrong password", so neither the response nor its
+        // timing reveals which e-mails exist.
+        boolean passwordMatches = passwordEncoder.matches(request.password(),
+                user != null ? user.getPasswordHash() : unknownUserPasswordHash);
+        if (user == null || !passwordMatches) {
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Bad credentials");
+        }
         if (!Boolean.TRUE.equals(user.getActive())) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Account is disabled");
         }
         return new LoginResponse(jwtIssuer.issueToken(user.getId(), user.getEmail(),
-                user.getRoles().stream().map(r -> "ROLE_" + r).toList()));
+                user.getRoles().stream().map(r -> "ROLE_" + r).toList(), issuedAt));
     }
 
     @Override
