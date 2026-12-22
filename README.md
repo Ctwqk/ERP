@@ -16,7 +16,7 @@ This is a runnable backend portfolio project. It has Swagger UIs, a real local t
 - **Documents:** direct-to-MinIO presigned uploads; completion verifies the stored size before publishing an event. Upload completion and order import belong to the uploader; attaching uploads to an existing order requires its owner.
 - **Tasks:** assignee/reference validation through the other services, stock prerequisites, status transitions, and completion events.
 - **Notifications:** per-user inboxes consuming document and task events, with deterministic deduplication keys and read/unread state.
-- **Users/auth:** administrator bootstrap, BCrypt passwords, ADMIN/HR/USER rules, RSA-signed JWTs, public JWKS, and an auth-service logout blacklist in Redis.
+- **Users/auth:** administrator bootstrap, BCrypt passwords, ADMIN/HR/USER rules, RSA-signed JWTs, public JWKS, an auth-service logout blacklist, and account-wide token revocation across all services through Redis.
 
 ## Architecture
 
@@ -27,7 +27,8 @@ flowchart LR
     Client --> Inv["inventory-service :41803"]
     Client --> Task["task-service :41805"]
     Client --> Note["notification-service :41806"]
-    Auth --> Redis[(Redis blacklist)]
+    Auth -->|logout blacklist, revocation times| Redis[(Redis)]
+    Item & Inv & Task & Note -->|revocation check| Redis
     Item -->|stock check + caller JWT| Inv
     Task -->|caller JWT| Auth
     Task -->|reference lookup + caller JWT| Item
@@ -45,7 +46,7 @@ flowchart LR
     Note --> DB
 ```
 
-Every service validates the JWT signature, expiry, and issuer. Internal HTTP calls forward the caller's token. Services own separate databases; cross-service IDs are references rather than cross-database foreign keys. `erp-common` holds security, error handling, OpenAPI configuration, and event contracts.
+Every service validates the JWT signature, expiry, and issuer, and checks in Redis that the user's tokens have not been revoked. Without Redis, authenticated requests fail. Internal HTTP calls forward the caller's token. Services own separate databases; cross-service IDs are references rather than cross-database foreign keys. `erp-common` holds security, error handling, OpenAPI configuration, and event contracts.
 
 ## Domain model
 
@@ -133,7 +134,9 @@ curl -fsS http://localhost:41802/api/uoms -H "Authorization: Bearer $TOKEN" | jq
 
 Paste `TOKEN`'s value into Swagger's **Authorize** dialog (without the `Bearer ` prefix). The JWT's `uid` identifies the account, `sub` is the email, and `roles` contains `ROLE_`-prefixed authorities. `JWT_ISSUER=http://auth-service:8080` is the issuer identifier inside this local stack; browsers do not have to resolve it. Public keys come from user-service's `/.well-known/jwks.json` endpoint.
 
-By default the signing key is generated in memory. Restarting auth replaces the signing key; log in again. Other services may continue accepting old tokens while they retain the previous public key in their JWKS cache. This is a development token issuer, not an OIDC authorization server: there is no authorization-code flow, discovery endpoint, refresh token, or client registration. Logout blacklisting is checked **only by user-service**; other services accept a previously issued token until expiry (default 60 minutes).
+By default the signing key is generated in memory. Restarting auth replaces the signing key; log in again. Other services may continue accepting old tokens while they retain the previous public key in their JWKS cache. This is a development token issuer, not an OIDC authorization server: there is no authorization-code flow, discovery endpoint, refresh token, or client registration. Logout blacklisting is checked **only by user-service**; other services accept a logged-out token until expiry (default 60 minutes).
+
+Disabling or deleting an account, removing a role (or deleting it), and changing a password revoke **all** of the user's existing tokens in **every service** at once: user-service stores `jwt:valid_from:<userId>` in Redis, and tokens issued before that time get a 401. Log in again afterwards, also after changing your own password. The Compose Redis has no persistent volume, so losing its data makes such tokens usable again until they expire; user-service still refuses account management by disabled accounts.
 
 For a persistent development key, generate an RSA PKCS12 keystore with `keytool`, mount it read-only into `auth-service` using an ignored `docker-compose.override.yml`, and set `AUTH_KEYSTORE_LOCATION` to the container path plus `AUTH_KEYSTORE_PASSWORD`, `AUTH_KEY_ALIAS`, and optionally `AUTH_KEY_PASSWORD`. The container runs as UID/GID 10001, so the mounted file must be readable by that user. Never commit the keystore, override, or passwords.
 
@@ -149,9 +152,9 @@ For a persistent development key, generate an RSA PKCS12 keystore with `keytool`
 | Tasks | `/api/tasks`, `PATCH /api/tasks/{id}/status`, `/{id}/links` | OPEN → IN_PROGRESS → DONE; cancel from OPEN/IN_PROGRESS |
 | Notifications | `/api/notifications`, `PATCH /api/notifications/{id}/read` | recipient-only access and event deduplication |
 
-The ledger route is `GET /api/inventory/stocks/{stockId}/transactions`; it uses the **stock row ID**, whereas stock lookup and movement creation use the **item ID**. The document upload paths retain the original `images` naming but accept other file types. ORDER upload `linkId` can be a fresh batch UUID before an order exists; an existing order ID requires the caller to own that order. Raw document metadata create/update/delete endpoints are ADMIN-only; catalog, task, and document reads are shared across authenticated users.
+The ledger route is `GET /api/inventory/stocks/{stockId}/transactions`; it uses the **stock row ID**, whereas stock lookup and movement creation use the **item ID**. The document upload paths retain the original `images` naming but accept other file types. ORDER upload `linkId` can be a fresh batch UUID before an order exists; an existing order ID requires the caller to own that order. Raw document metadata create/update/delete endpoints are ADMIN-only; catalog, task, and document reads are shared across authenticated users, except that ORDER documents can only be downloaded by their uploader or an ADMIN.
 
-For spreadsheet imports, use columns `item_id`, `sku_code`, `quantity`, `unit_price_cents`, and optional `document_ids`. Supply an item ID or SKU; quantities are positive integers and prices are whole cents. Empty rows are ignored; incomplete rows, malformed IDs, formulas, fractional numbers and numeric overflow reject the entire import. Use text cells for large integer values that Excel cannot represent exactly. The helper creates a real workbook with Python's standard library:
+For spreadsheet imports, use columns `item_id`, `sku_code`, `quantity`, `unit_price_cents`, and optional `document_ids`. Supply an item ID or SKU; quantities are positive integers and prices are whole cents. Empty rows are ignored; incomplete rows, malformed IDs, formulas, fractional numbers fractional numbers and numeric overflow reject the entire import. ORDER uploads are limited to 1 MB and 5,000 rows (other documents: 100 MB). Use text cells for large integer values that Excel cannot represent exactly. The helper creates a real workbook with Python's standard library:
 
 ```bash
 python3 scripts/make_order_xlsx.py order.xlsx 'BOLT:4:250' 'STEEL:10:15'
@@ -178,7 +181,7 @@ Testcontainers uses Spring-managed lifecycle cleanup plus its JVM shutdown hook.
 ```text
 pom.xml                     Maven reactor, Java 17, Spring Boot 3.5
 ├── erp-common/             security, OpenAPI, errors, event contracts, test container policy
-├── user-service/           accounts, roles, JWT issuer; PostgreSQL + Redis
+├── user-service/           accounts, roles, JWT issuer and revocation; PostgreSQL + Redis
 ├── item-service/           catalog, BOM, order and document packages; MinIO + RabbitMQ
 ├── inventory-service/      stock and movement ledger
 ├── task-service/           task workflow, HTTP ports, RabbitMQ producer
@@ -192,7 +195,7 @@ Spring Security OAuth2 resource servers · Spring Data JPA/Hibernate · Flyway �
 
 ## Design limits and follow-ups
 
-- This is a local, single-organization demonstration. Catalog, inventory and task endpoints have broad authenticated access; there is no tenant isolation or complete departmental permission model. Documents are shared within that organization, while orders and notifications are private to their users.
+- This is a local, single-organization demonstration. Catalog, inventory and task endpoints have broad authenticated access; there is no tenant isolation or complete departmental permission model. Documents are shared within that organization, while orders, the contents of ORDER documents and notifications are private to their users; the metadata of ORDER documents is still listed for everyone.
 - The five databases share one PostgreSQL process and development database credentials. Production would need per-service credentials, TLS, external secrets, backups and operational monitoring.
 - Event publication occurs **after database commit**, without a transactional outbox or publisher-confirm recovery. A crash in that gap can lose an event. Consumers retry three times; exhausted messages are discarded, with no dead-letter recovery UI. Add an outbox and dead-letter queues before relying on this operationally.
 - Notification deduplication has a database unique key. Spreadsheet imports lock the source document and record a unique source-document ID on the resulting order, so concurrent imports return the same order. Ordinary attachments do not count as import provenance. Inventory movements have row locks; other workflows do not claim full concurrent-update protection.
