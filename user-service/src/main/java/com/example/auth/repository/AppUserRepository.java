@@ -1,7 +1,9 @@
 package com.example.auth.repository;
 
 import com.example.auth.domain.AppUser;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.domain.Page;
@@ -15,6 +17,20 @@ import java.util.UUID;
 @Repository
 public interface AppUserRepository extends JpaRepository<AppUser, UUID> {
     Optional<AppUser> findByEmail(String email);
+
+    /** For login: does not load the entity, so that a later locking query returns the current state. */
+    Optional<Credentials> findCredentialsByEmail(String email);
+
+    boolean existsByIdAndActiveTrue(UUID id);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select u from AppUser u where u.id = :id")
+    Optional<AppUser> findByIdForUpdate(@Param("id") UUID id);
+
+    /** Waits for account changes in progress and keeps new ones out until the transaction ends. */
+    @Lock(LockModeType.PESSIMISTIC_READ)
+    @Query("select u from AppUser u where u.id = :id")
+    Optional<AppUser> findByIdForShare(@Param("id") UUID id);
 
     @Query("""
             select u from AppUser u
@@ -41,4 +57,7 @@ public interface AppUserRepository extends JpaRepository<AppUser, UUID> {
                   @Param("email") String email,
                   @Param("passwordHash") String passwordHash,
                   @Param("active") Boolean active);
+
+    record Credentials(UUID id, String passwordHash) {
+    }
 }

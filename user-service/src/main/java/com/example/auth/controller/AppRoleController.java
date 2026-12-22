@@ -1,7 +1,10 @@
 package com.example.auth.controller;
 
 import com.example.auth.dto.AppRoleDto;
+import com.example.auth.security.Caller;
+import com.example.auth.security.SecurityUtils;
 import com.example.auth.service.AppRoleService;
+import com.example.auth.service.AppUserService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import java.util.List;
@@ -20,18 +23,22 @@ import org.springframework.web.bind.annotation.RestController;
 @Tag(name = "Roles")
 public class AppRoleController {
     private final AppRoleService appRoleService;
+    private final AppUserService appUserService;
 
-    public AppRoleController(AppRoleService appRoleService) {
+    public AppRoleController(AppRoleService appRoleService, AppUserService appUserService) {
         this.appRoleService = appRoleService;
+        this.appUserService = appUserService;
     }
 
     @GetMapping
     public List<AppRoleDto> list() {
+        requireActiveCaller();
         return appRoleService.getAllRoles();
     }
 
     @GetMapping("/{id}")
     public AppRoleDto getById(@PathVariable UUID id) {
+        requireActiveCaller();
         return appRoleService.getRoleById(id);
     }
 
@@ -39,6 +46,7 @@ public class AppRoleController {
     @Operation(summary = "Find a role by name",
             description = "Allowed names: ADMIN, HR, SALE, FINANCE, MANAGER, EMPLOYEE, USER, GUEST")
     public AppRoleDto getByName(@PathVariable String name) {
+        requireActiveCaller();
         return appRoleService.getRoleByName(name);
     }
 
@@ -46,6 +54,10 @@ public class AppRoleController {
     @ResponseStatus(HttpStatus.NO_CONTENT)
     @PreAuthorize("hasRole('ADMIN')")
     public void delete(@PathVariable UUID id) {
-        appRoleService.deleteRole(id);
+        appRoleService.deleteRole(Caller.current(), id);
+    }
+
+    private void requireActiveCaller() {
+        appUserService.requireActive(SecurityUtils.currentUserIdOrThrow());
     }
 }

@@ -1,9 +1,11 @@
 package com.example.auth.service;
 
+import com.example.auth.domain.AppRole;
 import com.example.auth.domain.AppRole.RoleName;
 import com.example.auth.dto.AppRoleDto;
 import com.example.auth.repository.AppRoleRepository;
 import com.example.auth.repository.AppUserRoleRepository;
+import com.example.auth.security.Caller;
 import java.util.List;
 import java.util.UUID;
 import org.springframework.http.HttpStatus;
@@ -17,12 +19,14 @@ public class AppRoleServiceImpl implements AppRoleService {
 
     private final AppRoleRepository appRoleRepository;
     private final AppUserRoleRepository appUserRoleRepository;
+    private final AccountLocks accountLocks;
     private final JwtBlacklistService jwtBlacklistService;
 
     public AppRoleServiceImpl(AppRoleRepository appRoleRepository, AppUserRoleRepository appUserRoleRepository,
-            JwtBlacklistService jwtBlacklistService) {
+            AccountLocks accountLocks, JwtBlacklistService jwtBlacklistService) {
         this.appRoleRepository = appRoleRepository;
         this.appUserRoleRepository = appUserRoleRepository;
+        this.accountLocks = accountLocks;
         this.jwtBlacklistService = jwtBlacklistService;
     }
 
@@ -45,13 +49,13 @@ public class AppRoleServiceImpl implements AppRoleService {
     }
 
     @Override
-    public void deleteRole(UUID id) {
-        if (!appRoleRepository.existsById(id)) {
-            throw notFound();
-        }
+    public void deleteRole(Caller caller, UUID id) {
+        // From here on nobody can be granted the role, so the list of holders below is complete.
+        AppRole role = appRoleRepository.findByIdForUpdate(id).orElseThrow(AppRoleServiceImpl::notFound);
         // Deleting a role takes it away from everyone who has it, so their tokens must not keep granting it.
-        List<UUID> holders = appUserRoleRepository.findAllByRoleId(id).stream().map(ur -> ur.getUser().getId()).toList();
-        appRoleRepository.deleteById(id);
+        List<UUID> holders = appUserRoleRepository.findUserIdsByRoleId(id);
+        accountLocks.lock(caller.id(), holders);
+        appRoleRepository.delete(role);
         holders.forEach(jwtBlacklistService::revokeUserTokens);
     }
 

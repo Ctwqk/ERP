@@ -3,6 +3,8 @@ package com.example.auth.repository;
 import com.example.auth.domain.AppUserRole;
 import com.example.auth.domain.AppRole.RoleName;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 
 import java.util.List;
@@ -18,6 +20,10 @@ public interface AppUserRoleRepository extends JpaRepository<AppUserRole, AppUse
     List<AppUserRole> findAllByRoleName(RoleName roleName);
 
     List<AppUserRole> findAllByRoleId(UUID roleId);
+
+    /** Ids only: the accounts must not be loaded before they are locked. */
+    @Query("select ur.user.id from AppUserRole ur where ur.role.id = :roleId")
+    List<UUID> findUserIdsByRoleId(@Param("roleId") UUID roleId);
 
     List<AppUserRole> findAllByUserIdIn(List<UUID> userIds);
 

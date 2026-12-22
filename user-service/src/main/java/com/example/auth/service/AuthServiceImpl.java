@@ -4,6 +4,7 @@ import com.example.auth.domain.AppUser;
 import com.example.auth.dto.LoginRequest;
 import com.example.auth.dto.LoginResponse;
 import com.example.auth.repository.AppUserRepository;
+import com.example.auth.repository.AppUserRepository.Credentials;
 import com.example.auth.security.JwtIssuer;
 import java.time.Duration;
 import java.time.Instant;
@@ -38,24 +39,31 @@ public class AuthServiceImpl implements AuthService {
     }
 
     @Override
-    @Transactional(readOnly = true)
     public LoginResponse login(LoginRequest request) {
-        // Taken before the account is read: if the account changes from here on, the token counts as issued before
-        // the change and is revoked with the older ones.
-        Instant issuedAt = Instant.now();
-        AppUser user = appUserRepository.findByEmail(request.email()).orElse(null);
+        Credentials credentials = appUserRepository.findCredentialsByEmail(request.email()).orElse(null);
         // Same answer and same hashing work for "no such user" and "wrong password", so neither the response nor its
         // timing reveals which e-mails exist.
         boolean passwordMatches = passwordEncoder.matches(request.password(),
-                user != null ? user.getPasswordHash() : unknownUserPasswordHash);
-        if (user == null || !passwordMatches) {
-            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Bad credentials");
+                credentials != null ? credentials.passwordHash() : unknownUserPasswordHash);
+        if (credentials == null || !passwordMatches) {
+            throw badCredentials();
+        }
+        // Account changes hold a write lock on this row from before they revoke the tokens until they commit. With
+        // this lock the token is therefore either issued before the revocation, which then covers it, or it is issued
+        // from the state after the change. Taken after the slow password check, so guessing passwords locks nothing.
+        AppUser user = appUserRepository.findByIdForShare(credentials.id()).orElseThrow(AuthServiceImpl::badCredentials);
+        if (!user.getPasswordHash().equals(credentials.passwordHash())) {
+            throw badCredentials(); // changed since it was checked
         }
         if (!Boolean.TRUE.equals(user.getActive())) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Account is disabled");
         }
         return new LoginResponse(jwtIssuer.issueToken(user.getId(), user.getEmail(),
-                user.getRoles().stream().map(r -> "ROLE_" + r).toList(), issuedAt));
+                user.getRoles().stream().map(r -> "ROLE_" + r).toList(), Instant.now()));
+    }
+
+    private static ResponseStatusException badCredentials() {
+        return new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Bad credentials");
     }
 
     @Override

@@ -3,11 +3,11 @@ package com.example.auth.service;
 import com.example.common.security.TokenValidFromValidator;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.support.TransactionSynchronization;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -18,13 +18,34 @@ public class JwtBlacklistService {
     /** Resource servers accept a token for up to 60 s after it expired (clock skew), so entries outlive that. */
     private static final Duration EXPIRY_MARGIN = Duration.ofMinutes(2);
 
+    /**
+     * Revocations are kept at least this long, even if tokens are now issued for a shorter time: after
+     * security.jwt.access-minutes was reduced, tokens with the previous lifetime are still around.
+     */
+    private static final Duration MIN_VALID_FROM_TTL = Duration.ofHours(24);
+
+    /** Never moves the timestamp back and never shortens the time to live, whatever order writes arrive in. */
+    private static final RedisScript<Long> RAISE_VALID_FROM = RedisScript.of("""
+            local ttl = redis.call('PTTL', KEYS[1])
+            local current = tonumber(redis.call('GET', KEYS[1]) or '')
+            if not current or tonumber(ARGV[1]) > current then
+                redis.call('SET', KEYS[1], ARGV[1], 'KEEPTTL')
+            end
+            if ttl ~= -1 and ttl < tonumber(ARGV[2]) then
+                redis.call('PEXPIRE', KEYS[1], ARGV[2])
+            end
+            return 1
+            """, Long.class);
+
     private final StringRedisTemplate redis;
     private final Duration validFromTtl;
 
     public JwtBlacklistService(StringRedisTemplate redis,
             @Value("${security.jwt.access-minutes}") long accessMinutes) {
         this.redis = redis;
-        this.validFromTtl = Duration.ofMinutes(accessMinutes).plus(EXPIRY_MARGIN);
+        Duration lifetime = Duration.ofMinutes(accessMinutes);
+        this.validFromTtl = (lifetime.compareTo(MIN_VALID_FROM_TTL) > 0 ? lifetime : MIN_VALID_FROM_TTL)
+                .plus(EXPIRY_MARGIN);
     }
 
     public void blacklist(String jti, Duration ttl) {
@@ -40,24 +61,18 @@ public class JwtBlacklistService {
     }
 
     /**
-     * Revokes every token issued to the user so far, in all services. Inside a transaction the timestamp is written
-     * twice: immediately, so the account change is rolled back when Redis is down, and again after the commit, to
-     * catch a login that still read the old account state while the change was in progress.
+     * Revokes every token issued to the user so far, in all services. Call it inside the transaction that changes the
+     * account, while holding the write lock on the account row. Login takes a lock on the same row to issue a token,
+     * so between this call and the commit no token can be issued from the old account state, and nothing has to be
+     * written after the commit. If Redis is down the exception rolls the account change back.
      */
     public void revokeUserTokens(UUID userId) {
-        storeValidFrom(userId);
-        if (TransactionSynchronizationManager.isSynchronizationActive()) {
-            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                @Override
-                public void afterCommit() {
-                    storeValidFrom(userId);
-                }
-            });
-        }
+        // + 1: a token issued earlier in this very millisecond is revoked as well.
+        raiseValidFrom(userId, Instant.now().toEpochMilli() + 1);
     }
 
-    private void storeValidFrom(UUID userId) {
-        redis.opsForValue().set(TokenValidFromValidator.key(userId), String.valueOf(Instant.now().toEpochMilli()),
-                validFromTtl);
+    void raiseValidFrom(UUID userId, long validFromMillis) {
+        redis.execute(RAISE_VALID_FROM, List.of(TokenValidFromValidator.key(userId)),
+                String.valueOf(validFromMillis), String.valueOf(validFromTtl.toMillis()));
     }
 }

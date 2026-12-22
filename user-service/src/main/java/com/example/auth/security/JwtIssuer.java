@@ -39,7 +39,7 @@ public class JwtIssuer {
         return issueToken(userId, email, roles, Instant.now());
     }
 
-    /** @param issuedAt when the account state behind this token was read; revocation compares against it */
+    /** @param issuedAt taken while the account row is locked (see login); revocation compares against it */
     public String issueToken(UUID userId, String email, List<String> roles, Instant issuedAt) {
         try {
             Instant exp = issuedAt.plus(Duration.ofMinutes(accessMinutes));

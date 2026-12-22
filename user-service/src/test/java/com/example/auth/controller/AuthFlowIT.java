@@ -14,6 +14,7 @@ import com.example.auth.ContainersConfig;
 import com.jayway.jsonpath.JsonPath;
 import com.nimbusds.jose.jwk.JWKSet;
 import com.nimbusds.jwt.SignedJWT;
+import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
@@ -23,10 +24,12 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
+import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 
 /** End-to-end auth behaviour on PostgreSQL + Redis: bootstrap admin, login, JWKS, role rules, logout, revocation. */
 @SpringBootTest(properties = {
@@ -331,5 +334,61 @@ class AuthFlowIT {
         mvc.perform(put("/api/users").header("Authorization", bearer(jack)).contentType(MediaType.APPLICATION_JSON)
                 .content("{\"id\":\"%s\",\"active\":true}".formatted(jackId))).andExpect(status().isForbidden());
         login("jack@erp.test", "jack-password-1").andExpect(status().isForbidden());
+    }
+
+    @Test
+    @Order(11)
+    void disabledAdministratorIsRejectedByEveryEndpointEvenIfTheRevocationIsLost() throws Exception {
+        String admin = token("admin@erp.test", ADMIN_PASSWORD);
+        String leoId = createUser(admin, "Leo", "leo@erp.test", "leo-password-1");
+        String miaId = createUser(admin, "Mia", "mia@erp.test", "mia-password-1");
+        for (String role : new String[] {"ADMIN", "HR"}) {
+            mvc.perform(post("/api/users/assign-role").param("userId", leoId).param("roleName", role)
+                    .header("Authorization", bearer(admin))).andExpect(status().isOk());
+        }
+        String userRole = roleId(admin, "USER");
+        String saleRole = roleId(admin, "SALE");
+        String leo = token("leo@erp.test", "leo-password-1");
+        manage(admin, "disableUser", leoId).andExpect(status().isOk());
+
+        // Redis restarted without its data
+        redis.execute((RedisCallback<Void>) connection -> {
+            connection.serverCommands().flushAll();
+            return null;
+        });
+
+        for (MockHttpServletRequestBuilder request : List.of(
+                get("/api/users/me"),
+                get("/api/users"),
+                get("/api/users/{id}", miaId),
+                get("/api/users/by-email").param("email", "mia@erp.test"),
+                put("/api/users").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"id\":\"%s\",\"active\":true}".formatted(leoId)),
+                put("/api/users").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"id\":\"%s\",\"active\":false}".formatted(miaId)),
+                post("/api/users/createUser").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"Alt\",\"email\":\"alt@erp.test\",\"password\":\"alt-password-1\"}"),
+                post("/api/users/assign-role").param("userId", miaId).param("roleName", "ADMIN"),
+                post("/api/users/remove-role").param("userId", miaId).param("roleId", userRole),
+                post("/api/users/change-password").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"oldPassword\":\"leo-password-1\",\"newPassword\":\"leo-password-2\"}"),
+                post("/api/users/disableUser").param("userId", miaId),
+                post("/api/users/enableUser").param("userId", leoId),
+                delete("/api/users/{id}", miaId),
+                get("/api/roles"),
+                get("/api/roles/{id}", saleRole),
+                get("/api/roles/by-name/SALE"),
+                delete("/api/roles/{id}", saleRole))) {
+            mvc.perform(request.header("Authorization", bearer(leo)))
+                    .andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.detail").value("Your account is disabled"));
+        }
+
+        mvc.perform(get("/api/users/{id}", miaId).header("Authorization", bearer(admin))).andExpect(status().isOk())
+                .andExpect(jsonPath("$.active").value(true))
+                .andExpect(jsonPath("$.roles.length()").value(1));
+        roleId(admin, "SALE"); // still exists
+        login("alt@erp.test", "alt-password-1").andExpect(status().isUnauthorized());
+        login("leo@erp.test", "leo-password-1").andExpect(status().isForbidden()); // password unchanged, still disabled
     }
 }

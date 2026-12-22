@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -14,6 +15,7 @@ import static org.mockito.Mockito.when;
 import com.example.auth.domain.AppUser;
 import com.example.auth.dto.LoginRequest;
 import com.example.auth.repository.AppUserRepository;
+import com.example.auth.repository.AppUserRepository.Credentials;
 import com.example.auth.security.JwtIssuer;
 import java.time.Instant;
 import java.util.List;
@@ -43,7 +45,9 @@ class AuthServiceImplTest {
     @BeforeEach
     void setUp() {
         eve.setId(UUID.randomUUID());
-        when(users.findByEmail(eve.getEmail())).thenReturn(Optional.of(eve));
+        when(users.findCredentialsByEmail(eve.getEmail()))
+                .thenReturn(Optional.of(new Credentials(eve.getId(), eve.getPasswordHash())));
+        when(users.findByIdForShare(eve.getId())).thenReturn(Optional.of(eve));
     }
 
     private ResponseStatusException failedLogin(String email, String password) {
@@ -80,18 +84,38 @@ class AuthServiceImplTest {
     }
 
     @Test
-    void tokenIsDatedBeforeTheAccountWasReadSoAConcurrentRevocationCoversIt() {
-        AtomicReference<Instant> read = new AtomicReference<>();
-        when(users.findByEmail(eve.getEmail())).thenAnswer(inv -> {
-            read.set(Instant.now());
+    void tokenIsIssuedFromTheStateReadUnderTheLock() {
+        AtomicReference<Instant> locked = new AtomicReference<>();
+        when(users.findByIdForShare(eve.getId())).thenAnswer(inv -> {
+            locked.set(Instant.now());
             return Optional.of(eve);
         });
         when(issuer.issueToken(eq(eve.getId()), eq("eve@erp.test"), eq(List.of()), any())).thenReturn("token");
 
         assertThat(service.login(new LoginRequest("eve@erp.test", "secret-1")).accessToken()).isEqualTo("token");
 
+        // A date from before the lock could be older than a revocation this login had to wait for.
         ArgumentCaptor<Instant> issuedAt = ArgumentCaptor.forClass(Instant.class);
         verify(issuer).issueToken(any(), any(), any(), issuedAt.capture());
-        assertThat(issuedAt.getValue()).isBeforeOrEqualTo(read.get());
+        assertThat(issuedAt.getValue()).isAfterOrEqualTo(locked.get());
+    }
+
+    @Test
+    void passwordChangedOrAccountDeletedDuringTheLoginIsRejected() {
+        when(users.findByIdForShare(eve.getId())).thenAnswer(inv -> {
+            eve.setPasswordHash("changed");
+            return Optional.of(eve);
+        });
+        assertThat(failedLogin("eve@erp.test", "secret-1").getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+
+        when(users.findByIdForShare(eve.getId())).thenReturn(Optional.empty());
+        assertThat(failedLogin("eve@erp.test", "secret-1").getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+    }
+
+    @Test
+    void wrongPasswordLocksNothing() {
+        failedLogin("eve@erp.test", "guess");
+
+        verify(users, never()).findByIdForShare(any());
     }
 }
