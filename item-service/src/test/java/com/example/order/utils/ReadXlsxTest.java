@@ -11,12 +11,20 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
+import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import java.util.zip.CRC32;
+import java.util.zip.Deflater;
+import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import org.apache.poi.openxml4j.opc.OPCPackage;
 import org.apache.poi.openxml4j.util.ZipSecureFile;
@@ -340,7 +348,7 @@ class ReadXlsxTest {
                 + "<sheetData><row r=\"1\"/></sheetData></worksheet>";
         assertRejectedBeforeLoading(XlsxFixtures.addParts(tooMany, Map.of("xl/worksheets/sheet2.xml", headerOnly)),
                 "more than 5000 rows");
-        assertRejectedBeforeLoading(XlsxFixtures.withSheetData("<row r=\"1\"/>".repeat(5_002)), "more than 5000 rows");
+        assertRejectedBeforeLoading(XlsxFixtures.withSheetData(numbered("<row r=\"1\" ht=\"%d\"/>", 5_002)), "more than 5000 rows");
     }
 
     /** The limit both readers apply to the loaded sheet, independently of the check before loading. */
@@ -424,18 +432,23 @@ class ReadXlsxTest {
     }
 
     private static byte[] withVml(String content) {
+        return XlsxFixtures.addParts(orderWithOtherParts(), Map.of("xl/drawings/vmlDrawing1.vml", content));
+    }
+
+    /** One order line in a package that may also contain .vml and .png parts. */
+    private static byte[] orderWithOtherParts() {
         byte[] file = XlsxFixtures.orderBySku(new Object[] {"BOLT", 1, 25});
         String types = """
                 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
                 <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
                 <Default Extension="xml" ContentType="application/xml"/>
+                <Default Extension="png" ContentType="image/png"/>
                 <Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/>
                 <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
                 <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
                 <Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>
                 </Types>""";
-        return XlsxFixtures.addParts(XlsxFixtures.replacePart(file, "[Content_Types].xml", types),
-                Map.of("xl/drawings/vmlDrawing1.vml", content));
+        return XlsxFixtures.replacePart(file, "[Content_Types].xml", types);
     }
 
     private static byte[] withEntries(byte[] file, int count) throws IOException {
@@ -456,6 +469,107 @@ class ReadXlsxTest {
 
         assertThat(ZipSecureFile.getMaxEntrySize()).isEqualTo(8L * 1024 * 1024);
         assertThat(ZipSecureFile.getMinInflateRatio()).isEqualTo(0.01);
+    }
+
+    /** 92 KiB of worksheet that compress to a few hundred bytes: small, but far below 1 %. */
+    @Test
+    void limitsTheCompressionOfSmallEntriesToo() throws Exception {
+        byte[] file = XlsxFixtures.withSheetData("<row r=\"1\"/>" + " ".repeat(92 * 1024));
+        assertThat(sizesOf(file, "xl/worksheets/sheet1.xml")).satisfies(size -> {
+            assertThat(size.unzipped()).isBetween(92 * 1024L, 100 * 1024L);
+            assertThat(size.compressed()).isLessThan(500);
+        });
+
+        assertRejectedBeforeLoading(file, "compressed too much: xl/worksheets/sheet1.xml");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"100, false", "100, true", "5000, false", "5000, true"}) // 5000: entries of more than 100 KiB
+    void acceptsEntriesCompressedToExactlyOnePercentAndRejectsLess(int noise, boolean image) throws Exception {
+        String name = image ? "xl/media/image1.png" : "custom/a.xml";
+        String limit = compressedToOnePercent(noise);
+        byte[] order = orderWithOtherParts();
+
+        byte[] accepted = XlsxFixtures.addParts(order, Map.of(name, limit));
+        ZipEntrySize size = sizesOf(accepted, name);
+        assertThat(size.compressed() * 100).isEqualTo(size.unzipped());
+        assertThat(size.unzipped() > 100 * 1024).isEqualTo(noise == 5000);
+        assertThat(ReadXlsx.readOrder(new ByteArrayInputStream(accepted)).items()).hasSize(1);
+        assertThat(ReadXlsx.readOrderWithMeta(new ByteArrayInputStream(accepted)).rows()).hasSize(1);
+
+        byte[] rejected = XlsxFixtures.addParts(order, Map.of(name, limit + " "));
+        size = sizesOf(rejected, name);
+        assertThat(size.compressed() * 100).isLessThan(size.unzipped());
+        assertRejectedBeforeLoading(rejected, "compressed too much: " + name);
+    }
+
+    @Test
+    void emptyEntriesHaveNoCompressionRatio() throws Exception {
+        byte[] file = XlsxFixtures.addParts(orderWithOtherParts(), Map.of("xl/media/empty.png", ""));
+
+        assertThat(ReadXlsx.readOrder(new ByteArrayInputStream(file)).items()).hasSize(1);
+    }
+
+    /** Not compressed at all, with the sizes only after the data, as some streaming writers produce it. */
+    @Test
+    void acceptsStoredEntriesWithADataDescriptor() throws Exception {
+        byte[] name = "custom/stored.xml".getBytes(StandardCharsets.UTF_8);
+        byte[] content = "<x>stored</x>".getBytes(StandardCharsets.UTF_8);
+        CRC32 crc = new CRC32();
+        crc.update(content);
+        byte[] order = XlsxFixtures.orderBySku(new Object[] {"BOLT", 1, 25});
+        byte[] file = ByteBuffer.allocate(30 + name.length + content.length + 16 + order.length)
+                .order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(0x04034b50).putShort((short) 20).putShort((short) 8).putShort((short) 0) // descriptor, stored
+                .putInt(0).putInt(0).putInt(0).putInt(0).putShort((short) name.length).putShort((short) 0)
+                .put(name).put(content)
+                .putInt(0x08074b50).putInt((int) crc.getValue()).putInt(content.length).putInt(content.length)
+                .put(order).array();
+
+        assertThat(ReadXlsx.readOrder(new ByteArrayInputStream(file)).items()).hasSize(1);
+        assertThat(ReadXlsx.readOrderWithMeta(new ByteArrayInputStream(file)).rows()).hasSize(1);
+    }
+
+    /** An XML document of exactly 100 times its compressed size: incompressible digits, filled up with spaces. */
+    private static String compressedToOnePercent(int noise) {
+        Random random = new Random(1);
+        String start = "<x>" + random.ints(noise, 0, 10).mapToObj(String::valueOf).collect(Collectors.joining()) + "</x>";
+        int length = start.length();
+        for (int i = 0; i < 100; i++) {
+            String content = start + " ".repeat(length - start.length());
+            int target = 100 * deflatedSize(content);
+            if (target == length) {
+                return content;
+            }
+            length = target;
+        }
+        throw new IllegalStateException("No fixed point");
+    }
+
+    private static int deflatedSize(String content) {
+        Deflater deflater = new Deflater(Deflater.DEFAULT_COMPRESSION, true); // as in ZipOutputStream
+        try {
+            deflater.setInput(content.getBytes(StandardCharsets.UTF_8));
+            deflater.finish();
+            return deflater.deflate(new byte[content.length() + 100]);
+        } finally {
+            deflater.end();
+        }
+    }
+
+    private record ZipEntrySize(long compressed, long unzipped) {
+    }
+
+    private static ZipEntrySize sizesOf(byte[] file, String name) throws IOException {
+        try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(file))) {
+            for (ZipEntry entry = zip.getNextEntry(); entry != null; entry = zip.getNextEntry()) {
+                if (entry.getName().equals(name)) {
+                    zip.transferTo(OutputStream.nullOutputStream()); // the sizes follow the data
+                    return new ZipEntrySize(entry.getCompressedSize(), entry.getSize());
+                }
+            }
+        }
+        throw new IllegalArgumentException("No entry " + name);
     }
 
     @Test

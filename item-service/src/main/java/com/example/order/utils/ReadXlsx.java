@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
+import java.util.zip.ZipEntry;
 import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamConstants;
 import javax.xml.stream.XMLStreamException;
@@ -50,9 +51,8 @@ public class ReadXlsx {
     static final int MAX_ZIP_ENTRIES = 100;
     static final int MAX_ENTRY_BYTES = 8 * 1024 * 1024;
     static final int MAX_UNZIPPED_BYTES = 16 * 1024 * 1024;
-    /** Compressed size divided by unzipped size; entries up to RATIO_FREE_BYTES are exempt, as in POI. */
-    static final double MIN_INFLATE_RATIO = 0.01;
-    static final int RATIO_FREE_BYTES = 100 * 1024;
+    /** No zip entry may unzip to more than this many times its compressed size, however small it is. */
+    static final int MAX_INFLATION = 100;
 
     private static final String SPREADSHEET_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     private static final Object PARSE_LOCK = new Object();
@@ -60,7 +60,7 @@ public class ReadXlsx {
     static {
         // JVM-wide POI settings; nothing else in this service uses POI.
         ZipSecureFile.setMaxEntrySize(MAX_ENTRY_BYTES);
-        ZipSecureFile.setMinInflateRatio(MIN_INFLATE_RATIO);
+        ZipSecureFile.setMinInflateRatio(1.0 / MAX_INFLATION);
         ZipSecureFile.setMaxFileCount(MAX_ZIP_ENTRIES);
     }
 
@@ -115,7 +115,7 @@ public class ReadXlsx {
     }
 
     private static byte[] readFile(InputStream in) throws IOException {
-        // Checked here as well as on upload: a presigned URL can be used again after the upload was verified.
+        // Checked here as well as on upload: administrators can register objects that were not uploaded through us.
         byte[] file = in.readNBytes(MAX_FILE_BYTES + 1);
         if (file.length > MAX_FILE_BYTES) {
             throw new IllegalArgumentException("Spreadsheet is larger than " + MAX_FILE_BYTES + " bytes");
@@ -184,8 +184,11 @@ public class ReadXlsx {
                     if (content.length > MAX_ENTRY_BYTES || unzippedBytes > MAX_UNZIPPED_BYTES) {
                         throw tooMuchContent();
                     }
-                    if (content.length > RATIO_FREE_BYTES
-                            && zip.getCompressedCount() < content.length * MIN_INFLATE_RATIO) {
+                    // The bytes the inflater really consumed, known now that the entry was read to its end. The sizes
+                    // in the entry's header may be missing (they can follow the data) or wrong. Stored entries are not
+                    // compressed, and their bytes are not always counted.
+                    if (entry.getMethod() != ZipEntry.STORED
+                            && zip.getCompressedCount() * MAX_INFLATION < content.length) {
                         throw new IllegalArgumentException("Spreadsheet is compressed too much: " + entry.getName());
                     }
                     checkEntry(entry.getName(), content);
