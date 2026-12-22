@@ -33,6 +33,7 @@ import io.minio.StatObjectResponse;
 import java.util.Optional;
 import java.util.UUID;
 import okhttp3.Headers;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -41,6 +42,8 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.HttpStatus;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.server.ResponseStatusException;
 
 @ExtendWith(MockitoExtension.class)
@@ -69,6 +72,17 @@ class DocumentUploadServiceTest {
             return d;
         });
         lenient().when(storage.presignedPutUrl(any(), any(), anyInt())).thenReturn("http://minio/put-url");
+        lenient().when(storage.copyIfUnchanged(any(), any(), any(), any())).thenReturn("etag-of-the-copy");
+        TransactionSynchronizationManager.initSynchronization();
+    }
+
+    @AfterEach
+    void tearDown() {
+        TransactionSynchronizationManager.clearSynchronization();
+    }
+
+    private static void endTransaction(int status) {
+        TransactionSynchronizationManager.getSynchronizations().forEach(s -> s.afterCompletion(status));
     }
 
     private static InitUploadRequest request(String linkType, Long size, DocType type) {
@@ -94,8 +108,9 @@ class DocumentUploadServiceTest {
         assertThat(doc.getValue().getTitle()).isEqualTo("drawing.pdf");
         assertThat(doc.getValue().getSizeBytes()).isEqualTo(1234L);
         assertThat(doc.getValue().getCreatedByUserId()).isEqualTo(USER);
-        assertThat(doc.getValue().getObjectKey()).startsWith("items/" + LINK + "/");
+        assertThat(doc.getValue().getObjectKey()).startsWith("staging/items/" + LINK + "/");
         assertThat(response.uploadUrl()).isEqualTo("http://minio/put-url");
+        verify(storage).presignedPutUrl("erp-assets", doc.getValue().getObjectKey(), 600);
         assertThat(response.documentId()).isEqualTo(doc.getValue().getId());
 
         ArgumentCaptor<DocumentLink> link = ArgumentCaptor.forClass(DocumentLink.class);
@@ -112,7 +127,7 @@ class DocumentUploadServiceTest {
         ArgumentCaptor<Document> doc = ArgumentCaptor.forClass(Document.class);
         verify(docs).save(doc.capture());
         assertThat(doc.getValue().getDocType()).isEqualTo(DocType.ORDER);
-        assertThat(doc.getValue().getObjectKey()).startsWith("orders/" + LINK + "/");
+        assertThat(doc.getValue().getObjectKey()).startsWith("staging/orders/" + LINK + "/");
     }
 
     @Test
@@ -208,27 +223,27 @@ class DocumentUploadServiceTest {
         d.setCreatedByUserId(USER);
         d.setStatus(Status.DRAFT);
         d.setBucket("erp-assets");
-        d.setObjectKey("orders/x/y");
+        d.setObjectKey("staging/orders/x/y");
         d.setSizeBytes(size);
-        when(docs.findById(d.getId())).thenReturn(Optional.of(d));
+        when(docs.findByIdForUpdate(d.getId())).thenReturn(Optional.of(d));
         return d;
     }
 
     private StatObjectResponse stat(long size) {
         return new StatObjectResponse(Headers.of("Content-Length", String.valueOf(size), "ETag", "\"abc\"",
-                "Last-Modified", "Mon, 19 Oct 2026 10:00:00 GMT"), "erp-assets", null, "orders/x/y");
+                "Last-Modified", "Mon, 19 Oct 2026 10:00:00 GMT"), "erp-assets", null, "staging/orders/x/y");
     }
 
     @Test
     void completeApprovesDocumentAndPublishesEventAfterVerifyingStoredSize() {
         Document doc = draft(500);
         when(links.existsByDocumentIdAndLinkId(doc.getId(), LINK)).thenReturn(true);
-        when(storage.stat("erp-assets", "orders/x/y")).thenReturn(Optional.of(stat(500)));
+        when(storage.stat("erp-assets", "staging/orders/x/y")).thenReturn(Optional.of(stat(500)));
 
         assertThat(service.complete(LINK, new CompleteUploadRequest(doc.getId()), USER, "u@example.com").ok()).isTrue();
 
         assertThat(doc.getStatus()).isEqualTo(Status.APPROVED);
-        assertThat(doc.getEtag()).isNotBlank();
+        assertThat(doc.getSizeBytes()).isEqualTo(500);
         ArgumentCaptor<DocumentUploadEvent> event = ArgumentCaptor.forClass(DocumentUploadEvent.class);
         verify(publisher).publishUploaded(event.capture());
         assertThat(event.getValue().documentIds()).containsExactly(doc.getId());
@@ -236,6 +251,52 @@ class DocumentUploadServiceTest {
         assertThat(event.getValue().linkId()).isEqualTo(LINK);
         assertThat(event.getValue().uploadedByUserId()).isEqualTo(USER);
         assertThat(event.getValue().uploadedBy()).isEqualTo("u@example.com");
+    }
+
+    @Test
+    void completeSealsTheVerifiedObjectUnderANewKeyAndThenRemovesTheUpload() {
+        Document doc = draft(500);
+        when(links.existsByDocumentIdAndLinkId(doc.getId(), LINK)).thenReturn(true);
+        when(storage.stat("erp-assets", "staging/orders/x/y")).thenReturn(Optional.of(stat(500)));
+
+        service.complete(LINK, new CompleteUploadRequest(doc.getId()), USER, "u");
+
+        assertThat(doc.getObjectKey()).matches("sealed/orders/x/y/[0-9a-f-]{36}");
+        assertThat(doc.getEtag()).isEqualTo("etag-of-the-copy");
+        verify(storage).copyIfUnchanged("erp-assets", "staging/orders/x/y", "abc", doc.getObjectKey());
+        verify(storage, never()).presignedPutUrl(any(), any(), anyInt());
+        verify(storage, never()).remove(any(), any());
+        endTransaction(TransactionSynchronization.STATUS_COMMITTED);
+        verify(storage).remove(any(), any());
+        verify(storage).remove("erp-assets", "staging/orders/x/y");
+    }
+
+    @Test
+    void rolledBackCompletionKeepsTheUploadAndRemovesTheCopy() {
+        Document doc = draft(500);
+        when(links.existsByDocumentIdAndLinkId(doc.getId(), LINK)).thenReturn(true);
+        when(storage.stat(any(), any())).thenReturn(Optional.of(stat(500)));
+
+        service.complete(LINK, new CompleteUploadRequest(doc.getId()), USER, "u");
+        endTransaction(TransactionSynchronization.STATUS_ROLLED_BACK);
+
+        verify(storage).remove(any(), any());
+        verify(storage).remove("erp-assets", doc.getObjectKey());
+    }
+
+    @Test
+    void uploadThatChangesWhileItIsCheckedIsNotApproved() {
+        Document doc = draft(500);
+        when(links.existsByDocumentIdAndLinkId(doc.getId(), LINK)).thenReturn(true);
+        when(storage.stat(any(), any())).thenReturn(Optional.of(stat(500)));
+        when(storage.copyIfUnchanged(any(), any(), eq("abc"), any()))
+                .thenThrow(new ResponseStatusException(HttpStatus.CONFLICT));
+
+        assertThatThrownBy(() -> service.complete(LINK, new CompleteUploadRequest(doc.getId()), USER, "u"))
+                .satisfies(t -> status(t, HttpStatus.CONFLICT));
+        assertThat(doc.getStatus()).isEqualTo(Status.DRAFT);
+        assertThat(doc.getObjectKey()).isEqualTo("staging/orders/x/y");
+        verify(publisher, never()).publishUploaded(any());
     }
 
     @Test
@@ -275,7 +336,7 @@ class DocumentUploadServiceTest {
                 .satisfies(t -> status(t, HttpStatus.CONFLICT));
 
         UUID missing = UUID.randomUUID();
-        when(docs.findById(missing)).thenReturn(Optional.empty());
+        when(docs.findByIdForUpdate(missing)).thenReturn(Optional.empty());
         assertThatThrownBy(() -> service.complete(LINK, new CompleteUploadRequest(missing), USER, "u"))
                 .satisfies(t -> status(t, HttpStatus.NOT_FOUND));
     }

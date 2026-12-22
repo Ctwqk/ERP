@@ -279,7 +279,7 @@ public class OrderServiceImpl implements OrderService {
         }
 
         ExcelOrderData data;
-        try (InputStream in = documentStorage.open(doc.getBucket(), doc.getObjectKey())) {
+        try (InputStream in = documentStorage.open(doc)) {
             data = ReadXlsx.readOrderWithMeta(in);
         } catch (ResponseStatusException e) {
             throw e;

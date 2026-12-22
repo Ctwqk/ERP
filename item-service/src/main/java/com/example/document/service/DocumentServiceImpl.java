@@ -83,7 +83,8 @@ public class DocumentServiceImpl implements DocumentService {
 
     @Override
     public void deleteDocument(UUID id) {
-        Document doc = find(id);
+        // Locked, because completing an upload moves the object to another key.
+        Document doc = documentRepository.findByIdForUpdate(id).orElseThrow(DocumentServiceImpl::notFound);
         documentRepository.delete(doc);
         storage.remove(doc.getBucket(), doc.getObjectKey());
     }
@@ -112,6 +113,7 @@ public class DocumentServiceImpl implements DocumentService {
         if (doc.getStatus() != Status.APPROVED) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Document is not available yet (upload incomplete)");
         }
+        storage.verify(doc);
         return storage.presignedGetUrl(doc.getBucket(), doc.getObjectKey(), DOWNLOAD_URL_SECONDS);
     }
 

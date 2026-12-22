@@ -17,8 +17,8 @@ public interface DocumentService {
     List<DocumentDto> getDocumentsByItemId(UUID itemId);
 
     /**
-     * Short-lived presigned download URL; only for {@code APPROVED} (fully uploaded) documents. ORDER documents are
-     * available to their uploader and to administrators only.
+     * Short-lived presigned download URL; only for {@code APPROVED} (fully uploaded) documents whose stored object
+     * still has the recorded size and ETag. ORDER documents are available to their uploader and to administrators only.
      */
     String downloadUrl(UUID documentId, UUID callerId, boolean callerIsAdmin);
 }

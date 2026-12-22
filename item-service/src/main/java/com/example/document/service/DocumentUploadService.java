@@ -26,12 +26,18 @@ import java.util.UUID;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.server.ResponseStatusException;
 
 /**
  * Two-step direct-to-storage upload: {@link #init} registers a DRAFT document and hands out a presigned PUT URL, the
  * client uploads the bytes straight to MinIO, then {@link #complete} verifies the object, approves the document and
  * publishes a {@link DocumentUploadEvent}.
+ *
+ * <p>The PUT URL does not limit the size and can be used again until it expires, so it only ever points to a staging
+ * key. {@link #complete} copies exactly the object it verified to a new sealed key, which is written once and for which
+ * no PUT URL exists. An approved document refers to the sealed key only.
  */
 @Service
 public class DocumentUploadService {
@@ -40,6 +46,7 @@ public class DocumentUploadService {
     /** ORDER documents are parsed in memory by the order import, so they get a much lower limit. */
     static final long MAX_ORDER_SIZE_BYTES = ReadXlsx.MAX_FILE_BYTES;
     static final int UPLOAD_URL_SECONDS = 10 * 60;
+    static final String SEALED_PREFIX = "sealed/";
 
     private final DocumentStorage storage;
     private final DocumentRepository docRepo;
@@ -96,7 +103,8 @@ public class DocumentUploadService {
         doc.setRevision("A");
         doc.setStatus(Status.DRAFT);
         doc.setBucket(storage.bucket());
-        doc.setObjectKey("%ss/%s/%s".formatted(linkType.name().toLowerCase(), linkId, docId));
+        doc.setObjectKey(DocumentStorage.STAGING_PREFIX
+                + "%ss/%s/%s".formatted(linkType.name().toLowerCase(), linkId, docId));
         doc.setEncryption(Encryption.NONE);
         doc.setCreatedByUserId(userId);
         doc = docRepo.save(doc);
@@ -115,7 +123,8 @@ public class DocumentUploadService {
 
     @Transactional
     public CompleteUploadResponse complete(UUID linkId, CompleteUploadRequest req, UUID userId, String username) {
-        Document doc = docRepo.findById(req.documentId())
+        // Locked, so that two simultaneous completions cannot both approve (and seal) an upload.
+        Document doc = docRepo.findByIdForUpdate(req.documentId())
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Document not found"));
 
         if (!userId.equals(doc.getCreatedByUserId())) {
@@ -128,7 +137,8 @@ public class DocumentUploadService {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Upload already completed");
         }
 
-        StatObjectResponse stat = storage.stat(doc.getBucket(), doc.getObjectKey())
+        String stagingKey = doc.getObjectKey();
+        StatObjectResponse stat = storage.stat(doc.getBucket(), stagingKey)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.CONFLICT,
                         "No object found in storage - upload the file to the presigned URL first"));
         rejectOversizedOrder(doc.getDocType(), stat.size());
@@ -137,12 +147,37 @@ public class DocumentUploadService {
                     "Size mismatch: declared %d bytes, stored %d bytes".formatted(doc.getSizeBytes(), stat.size()));
         }
 
+        String sealedKey = newSealedKey(stagingKey);
+        removeUnusedObjectAfterTransaction(doc.getBucket(), stagingKey, sealedKey);
+        doc.setEtag(storage.copyIfUnchanged(doc.getBucket(), stagingKey, stat.etag(), sealedKey));
+        doc.setObjectKey(sealedKey);
+        doc.setSizeBytes(stat.size());
         doc.setStatus(Status.APPROVED);
-        doc.setEtag(stat.etag());
         docRepo.save(doc);
         documentEventPublisher.publishUploaded(new DocumentUploadEvent(List.of(doc.getId()), doc.getDocType().name(),
                 linkId, null, userId, username));
         return new CompleteUploadResponse(true);
+    }
+
+    /** Different for every attempt, so that nothing ever writes to the key of an approved document again. */
+    private static String newSealedKey(String stagingKey) {
+        String prefix = DocumentStorage.STAGING_PREFIX; // drafts from before it was introduced do not have it
+        String path = stagingKey.startsWith(prefix) ? stagingKey.substring(prefix.length()) : stagingKey;
+        return SEALED_PREFIX + path + "/" + UUID.randomUUID();
+    }
+
+    /** The upload has to survive a rollback, so that the client can complete it again. */
+    private void removeUnusedObjectAfterTransaction(String bucket, String stagingKey, String sealedKey) {
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCompletion(int status) {
+                if (status == STATUS_COMMITTED) {
+                    storage.remove(bucket, stagingKey);
+                } else if (status == STATUS_ROLLED_BACK) {
+                    storage.remove(bucket, sealedKey);
+                }
+            }
+        });
     }
 
     private static void rejectOversizedOrder(DocType docType, long sizeBytes) {

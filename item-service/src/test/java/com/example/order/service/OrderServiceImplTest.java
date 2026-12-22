@@ -262,7 +262,7 @@ class OrderServiceImplTest {
     @Test
     void importCreatesOrderForTheGivenUserAndLinksTheSourceDocument() {
         Document doc = orderDocument("po.xlsx", Document.Status.APPROVED);
-        when(storage.open("b", "k")).thenReturn(new ByteArrayInputStream(
+        when(storage.open(doc)).thenReturn(new ByteArrayInputStream(
                 XlsxFixtures.orderBySku(new Object[] {"BOLT", 4, 100})));
         resolves(new ResolvedItem(bolt, "BOLT"));
         when(orders.findById(any(UUID.class))).thenAnswer(inv -> {
@@ -326,7 +326,7 @@ class OrderServiceImplTest {
     @Test
     void corruptSpreadsheetIsABadRequest() {
         Document doc = orderDocument("po.xlsx", Document.Status.APPROVED);
-        when(storage.open("b", "k")).thenReturn(new ByteArrayInputStream("not a workbook".getBytes()));
+        when(storage.open(doc)).thenReturn(new ByteArrayInputStream("not a workbook".getBytes()));
 
         assertThatThrownBy(() -> service.importOrderFromDocument(doc.getId(), ME))
                 .satisfies(t -> assertStatus(t, HttpStatus.BAD_REQUEST));
@@ -335,7 +335,7 @@ class OrderServiceImplTest {
     void spreadsheetsBeyondTheLimitsAreBadRequestsAndCreateNothing() {
         for (byte[] file : List.of(new byte[2 * 1024 * 1024], XlsxFixtures.withOrderLines(5_001))) {
             Document doc = orderDocument("po.xlsx", Document.Status.APPROVED);
-            when(storage.open(any(), any())).thenReturn(new ByteArrayInputStream(file));
+            when(storage.open(doc)).thenReturn(new ByteArrayInputStream(file));
 
             assertThatThrownBy(() -> service.importOrderFromDocument(doc.getId(), ME))
                     .satisfies(t -> assertStatus(t, HttpStatus.BAD_REQUEST));

@@ -2,9 +2,13 @@ package com.example.document;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
@@ -92,6 +96,15 @@ class DocumentServiceImplTest {
 
         assertDenied(id, OTHER, HttpStatus.FORBIDDEN);
         assertDenied(id, UPLOADER, HttpStatus.CONFLICT);
+    }
+
+    @Test
+    void noUrlForAStoredFileThatIsNotTheApprovedOne() {
+        UUID id = document(DocType.ORDER, Status.APPROVED, UPLOADER);
+        doThrow(new ResponseStatusException(HttpStatus.CONFLICT)).when(storage).verify(any());
+
+        assertThatThrownBy(() -> service.downloadUrl(id, UPLOADER, false)).isInstanceOf(ResponseStatusException.class);
+        verify(storage, never()).presignedGetUrl(any(), any(), anyInt());
     }
 
     @ParameterizedTest
