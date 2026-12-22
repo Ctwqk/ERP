@@ -30,6 +30,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
@@ -75,7 +76,7 @@ class AccountConcurrencyIT {
     @BeforeEach
     void setUp() throws Exception {
         admin = tokenOf(login("admin@erp.test", "admin-test-password"));
-        adminCaller = new Caller(users.findByEmail("admin@erp.test").orElseThrow().getId());
+        adminCaller = new Caller(users.findByEmail("admin@erp.test").orElseThrow().getId(), true, true);
     }
 
     @AfterEach
@@ -240,7 +241,7 @@ class AccountConcurrencyIT {
         MockHttpServletResponse response = sendWhileUncommitted(
                 () -> jdbc.queryForList("select id from app_user where id = ? for update", a.id()),
                 () -> send(token, request),
-                () -> service.removeRoleFromUser(new Caller(b.id()), a.id(), adminRole));
+                () -> service.removeRoleFromUser(new Caller(b.id(), true, true), a.id(), adminRole));
 
         assertThat(response.getStatus()).isEqualTo(403); // 401 would mean that it had not passed token validation
         assertThat(response.getContentAsString())
@@ -253,6 +254,27 @@ class AccountConcurrencyIT {
         assertThat(roles.findByName(RoleName.FINANCE)).isPresent();
         assertThat(redis.hasKey("jwt:valid_from:" + other.id())).isFalse();
         assertThat(me(token)).isEqualTo(401);
+    }
+
+    /** The token was issued before the grant, and the request reads the caller's roles only after the grant. */
+    @ParameterizedTest
+    @CsvSource({"USER, HR, update", "HR, ADMIN, grant ADMIN"})
+    void requestThatWaitsWhileItsCallerIsPromotedDoesNotGetTheNewRole(RoleName before, RoleName granted, String action)
+            throws Exception {
+        Account a = account(before);
+        Account other = account(RoleName.USER);
+        String token = tokenOf(login(a.email(), PASSWORD));
+        UUID role = roles.findByName(granted).orElseThrow().getId();
+
+        MockHttpServletResponse response = sendWhileUncommitted(
+                () -> service.assignRoleToUser(adminCaller, a.id(), role),
+                () -> send(token, privileged(action, a, other)));
+
+        assertThat(response.getStatus()).isEqualTo(403);
+        assertThat(rolesOf(a)).containsExactlyInAnyOrder(before.name(), granted.name());
+        assertThat(rolesOf(other)).containsExactly("USER");
+        assertThat(active(other)).isTrue();
+        assertThat(send(tokenOf(login(a.email(), PASSWORD)), privileged(action, a, other)).getStatus()).isEqualTo(200);
     }
 
     /** The same requests succeed if the administrator keeps the role, so it is the demotion that rejects them. */
@@ -299,7 +321,7 @@ class AccountConcurrencyIT {
                 () -> login(lea.email(), PASSWORD)).getStatus()).isEqualTo(403);
 
         Account max = account(RoleName.USER);
-        Caller self = new Caller(max.id());
+        Caller self = new Caller(max.id(), false, false);
         assertThat(sendWhileUncommitted(() -> service.changePassword(self, PASSWORD, "new-password-1"),
                 () -> login(max.email(), PASSWORD)).getStatus()).isEqualTo(401);
         assertThat(me(tokenOf(login(max.email(), "new-password-1")))).isEqualTo(200);

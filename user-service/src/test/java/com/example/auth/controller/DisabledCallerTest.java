@@ -38,6 +38,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestFactory;
 import org.springframework.data.domain.Pageable;
 import org.springframework.http.HttpStatus;
+import org.springframework.security.core.authority.AuthorityUtils;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.oauth2.jwt.Jwt;
@@ -46,8 +47,8 @@ import org.springframework.web.server.ResponseStatusException;
 
 /**
  * Someone whose account is disabled or deleted cannot use any account or role endpoint, and someone who lost a role
- * cannot use what the role allowed, even with a token that passed validation and still says ADMIN or HR. Real
- * controllers and services on mocked repositories.
+ * cannot use what the role allowed, even with a token that passed validation and still says ADMIN or HR. Someone who
+ * got a role cannot use it with an older token. Real controllers and services on mocked repositories.
  */
 class DisabledCallerTest {
 
@@ -95,7 +96,7 @@ class DisabledCallerTest {
     private void loginAs(String role) {
         SecurityContextHolder.getContext().setAuthentication(new JwtAuthenticationToken(
                 Jwt.withTokenValue("t").header("alg", "none").claim("uid", self.toString())
-                        .claim("roles", List.of(role)).build()));
+                        .claim("roles", List.of(role)).build(), AuthorityUtils.createAuthorityList(role)));
     }
 
     private static AppUserDto patch(UUID id) {
@@ -152,31 +153,72 @@ class DisabledCallerTest {
         }));
     }
 
-    /** The token says ADMIN, the database says something else. */
-    private Stream<DynamicTest> rejectedWithRole(RoleName actual, List<String> calls) {
-        return calls.stream().map(name -> DynamicTest.dynamicTest(actual + " " + name, () -> {
-            me.setActive(true);
-            me.getUserRoles().clear();
-            me.addUserRole(new AppUserRole(me, new AppRole(actual)));
-            loginAs("ROLE_ADMIN");
+    private void loginWith(RoleName inToken, RoleName inDatabase) {
+        me.setActive(true);
+        me.getUserRoles().clear();
+        me.addUserRole(new AppUserRole(me, new AppRole(inDatabase)));
+        loginAs("ROLE_" + inToken);
+    }
+
+    private Stream<DynamicTest> rejected(RoleName inToken, RoleName inDatabase, List<String> calls) {
+        String roles = "token " + inToken + ", database " + inDatabase + ": ";
+        return calls.stream().map(name -> DynamicTest.dynamicTest(roles + name, () -> {
+            loginWith(inToken, inDatabase);
             ThrowingCallable call = endpoints().get(name);
             assertThat(call).as(name).isNotNull();
 
             assertThatThrownBy(call).isInstanceOfSatisfying(ResponseStatusException.class,
                     e -> assertThat(e.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN));
 
-            assertThat(me.getRoles()).containsExactly(actual.name());
+            assertThat(me.getRoles()).containsExactly(inDatabase.name());
             assertNothingChanged();
         }));
     }
 
     @TestFactory
-    Stream<DynamicTest> rolesInTheTokenDoNotCount() {
-        return Stream.concat(
-                rejectedWithRole(RoleName.USER, List.of("list", "getByEmail", "update other", "createUser",
-                        "assignRole self", "assignRole other", "assignRole ADMIN self", "removeRole", "disableUser",
-                        "enableUser self", "enableUser other", "delete user", "delete role")),
-                rejectedWithRole(RoleName.HR, List.of("assignRole ADMIN self", "delete user", "delete role")));
+    Stream<DynamicTest> roleMustBeInTheTokenAndInTheDatabase() {
+        List<String> managerCalls = List.of("list", "getByEmail", "update other", "createUser", "assignRole self",
+                "assignRole other", "assignRole ADMIN self", "removeRole", "disableUser", "enableUser self",
+                "enableUser other", "delete user", "delete role");
+        List<String> adminCalls = List.of("assignRole ADMIN self", "delete user", "delete role");
+        return Stream.of(
+                rejected(RoleName.ADMIN, RoleName.USER, managerCalls),
+                rejected(RoleName.HR, RoleName.USER, managerCalls),
+                rejected(RoleName.ADMIN, RoleName.HR, adminCalls),
+                rejected(RoleName.USER, RoleName.HR, managerCalls),
+                rejected(RoleName.USER, RoleName.ADMIN, managerCalls),
+                rejected(RoleName.HR, RoleName.ADMIN, adminCalls)).flatMap(calls -> calls);
+    }
+
+    @Test
+    void newTokenAllowsWhatTheNewRoleAllows() {
+        loginWith(RoleName.HR, RoleName.HR);
+        AppUserDto patch = patch(other);
+        patch.setActive(false);
+        userController.update(patch);
+        assertThat(someone.getName()).isEqualTo("changed");
+        assertThat(someone.getActive()).isFalse();
+
+        loginWith(RoleName.ADMIN, RoleName.ADMIN);
+        userController.assignRole(other, "ADMIN");
+        assertThat(someone.getRoles()).containsExactly("ADMIN");
+        userController.enableUser(other);
+        assertThat(someone.getActive()).isTrue();
+        userController.delete(other);
+        verify(users).delete(someone);
+    }
+
+    @Test
+    void newManagerWithAnOldTokenCanEditItselfButNotItsActiveFlag() {
+        loginWith(RoleName.USER, RoleName.HR);
+        AppUserDto patch = patch(self);
+        patch.setActive(false);
+
+        userController.update(patch);
+
+        assertThat(me.getName()).isEqualTo("changed");
+        assertThat(me.getActive()).isTrue();
+        verifyNoInteractions(tokens);
     }
 
     @Test

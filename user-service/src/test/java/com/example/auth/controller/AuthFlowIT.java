@@ -391,4 +391,73 @@ class AuthFlowIT {
         login("alt@erp.test", "alt-password-1").andExpect(status().isUnauthorized());
         login("leo@erp.test", "leo-password-1").andExpect(status().isForbidden()); // password unchanged, still disabled
     }
+
+    private ResultActions assign(String token, String userId, String role) throws Exception {
+        return mvc.perform(post("/api/users/assign-role").param("userId", userId).param("roleName", role)
+                .header("Authorization", bearer(token)));
+    }
+
+    private ResultActions update(String token, String userId, String name, boolean active) throws Exception {
+        return mvc.perform(put("/api/users").header("Authorization", bearer(token))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"id\":\"%s\",\"name\":\"%s\",\"active\":%s}".formatted(userId, name, active)));
+    }
+
+    private void assertUnchanged(String token, String userId, String name, int roles) throws Exception {
+        mvc.perform(get("/api/users/{id}", userId).header("Authorization", bearer(token))).andExpect(status().isOk())
+                .andExpect(jsonPath("$.name").value(name))
+                .andExpect(jsonPath("$.active").value(true))
+                .andExpect(jsonPath("$.roles.length()").value(roles));
+    }
+
+    @Test
+    @Order(12)
+    void grantedRoleCannotBeUsedWithATokenFromBeforeTheGrant() throws Exception {
+        String admin = token("admin@erp.test", ADMIN_PASSWORD);
+        String noraId = createUser(admin, "Nora", "nora@erp.test", "nora-password-1");
+        String omarId = createUser(admin, "Omar", "omar@erp.test", "omar-password-1");
+        String paulaId = createUser(admin, "Paula", "paula@erp.test", "paula-password-1");
+        assign(admin, paulaId, "ADMIN").andExpect(status().isOk());
+
+        // USER becomes HR
+        String userToken = token("nora@erp.test", "nora-password-1");
+        assign(admin, noraId, "HR").andExpect(status().isOk());
+        me(userToken).andExpect(status().isOk()); // still valid, but only with the roles it was issued with
+        update(userToken, omarId, "changed", true).andExpect(status().isForbidden());
+        update(userToken, omarId, "Omar", false).andExpect(status().isForbidden());
+        manage(userToken, "disableUser", omarId).andExpect(status().isForbidden());
+        mvc.perform(get("/api/users").header("Authorization", bearer(userToken))).andExpect(status().isForbidden());
+        update(userToken, noraId, "Nora N.", false).andExpect(status().isOk())
+                .andExpect(jsonPath("$.name").value("Nora N."))
+                .andExpect(jsonPath("$.active").value(true));
+        assertUnchanged(admin, omarId, "Omar", 1);
+
+        String hrToken = token("nora@erp.test", "nora-password-1");
+        update(hrToken, omarId, "Omar O.", false).andExpect(status().isOk())
+                .andExpect(jsonPath("$.name").value("Omar O."))
+                .andExpect(jsonPath("$.active").value(false));
+        manage(hrToken, "enableUser", omarId).andExpect(status().isOk());
+
+        // HR becomes ADMIN
+        assign(admin, noraId, "ADMIN").andExpect(status().isOk());
+        assign(hrToken, omarId, "ADMIN").andExpect(status().isForbidden());
+        update(hrToken, paulaId, "changed", false).andExpect(status().isForbidden());
+        manage(hrToken, "disableUser", paulaId).andExpect(status().isForbidden());
+        manage(hrToken, "enableUser", paulaId).andExpect(status().isForbidden());
+        assign(hrToken, paulaId, "SALE").andExpect(status().isForbidden());
+        mvc.perform(post("/api/users/remove-role").param("userId", paulaId).param("roleId", roleId(admin, "ADMIN"))
+                .header("Authorization", bearer(hrToken))).andExpect(status().isForbidden());
+        mvc.perform(delete("/api/users/{id}", omarId).header("Authorization", bearer(hrToken)))
+                .andExpect(status().isForbidden());
+        assertUnchanged(admin, omarId, "Omar O.", 1);
+        assertUnchanged(admin, paulaId, "Paula", 2);
+        assign(hrToken, omarId, "SALE").andExpect(status().isOk()); // what HR may do still works
+
+        String adminToken = token("nora@erp.test", "nora-password-1");
+        assign(adminToken, omarId, "ADMIN").andExpect(status().isOk());
+        update(adminToken, paulaId, "Paula P.", false).andExpect(status().isOk())
+                .andExpect(jsonPath("$.active").value(false));
+        mvc.perform(delete("/api/users/{id}", omarId).header("Authorization", bearer(adminToken)))
+                .andExpect(status().isNoContent());
+    }
 }

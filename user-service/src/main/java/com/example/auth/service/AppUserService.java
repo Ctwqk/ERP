@@ -8,8 +8,8 @@ import org.springframework.data.domain.Pageable;
 
 /**
  * Every method that takes a {@link Caller} fails with 403 when the caller's account is disabled or gone or does not have
- * the required role in the database, whatever the token says. ADMIN and HR may do everything here, unless noted
- * otherwise, but HR cannot touch ADMIN accounts. The check and the action happen under the same row locks (see
+ * the required role in both the token and the database. ADMIN and HR may do everything here, unless noted otherwise,
+ * but HR cannot touch ADMIN accounts. The check and the action happen under the same row locks (see
  * {@link AccountLocks}).
  */
 public interface AppUserService {

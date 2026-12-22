@@ -1,5 +1,6 @@
 package com.example.auth.security;
 
+import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.oauth2.jwt.Jwt;
 
@@ -10,7 +11,10 @@ public final class SecurityUtils {
     }
 
     public static UUID currentUserIdOrThrow() {
-        var auth = SecurityContextHolder.getContext().getAuthentication();
+        return userIdOrThrow(SecurityContextHolder.getContext().getAuthentication());
+    }
+
+    static UUID userIdOrThrow(Authentication auth) {
         if (auth == null || !(auth.getPrincipal() instanceof Jwt jwt)) {
             throw new IllegalStateException("No JWT principal");
         }

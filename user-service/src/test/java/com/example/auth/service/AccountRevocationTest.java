@@ -23,6 +23,7 @@ import com.example.auth.security.Caller;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -46,8 +47,8 @@ class AccountRevocationTest {
 
     private final PasswordEncoder encoder = new BCryptPasswordEncoder(4);
     private final UUID id = UUID.randomUUID();
-    private final Caller admin = new Caller(UUID.randomUUID());
-    private final Caller self = new Caller(id);
+    private final Caller admin = new Caller(UUID.randomUUID(), true, true);
+    private final Caller self = new Caller(id, false, true);
     private final AppRole hr = new AppRole(RoleName.HR);
     private final AppUser administrator = new AppUser("Ada", "admin@erp.test", "x");
     private AppUser user;
@@ -176,8 +177,8 @@ class AccountRevocationTest {
         when(users.findByIdForUpdate(any())).thenReturn(Optional.of(user));
         AccountLocks locks = new AccountLocks(users);
 
-        locks.lock(high, List.of(middle, low));
-        locks.lock(low, List.of(high, middle));
+        locks.lock(new Caller(high, false, false), List.of(middle, low));
+        locks.lock(new Caller(low, false, false), List.of(high, middle));
 
         InOrder order = inOrder(users);
         for (int i = 0; i < 2; i++) {
@@ -194,7 +195,7 @@ class AccountRevocationTest {
         AppUser other = new AppUser("Hugo", "hugo@erp.test", "x");
         other.setId(UUID.randomUUID());
         other.addUserRole(new AppUserRole(other, hr));
-        Caller hrCaller = new Caller(other.getId());
+        Caller hrCaller = new Caller(other.getId(), false, true);
         when(users.findByIdForUpdate(other.getId())).thenReturn(Optional.of(other));
         when(roles.findByIdForUpdate(adminRole.getId())).thenReturn(Optional.of(adminRole));
 
@@ -206,5 +207,38 @@ class AccountRevocationTest {
                 .satisfies(t -> assertStatus(t, HttpStatus.FORBIDDEN));
         assertThat(user.getActive()).isTrue();
         verifyNoInteractions(tokens);
+    }
+
+    @Test
+    void tokenFromBeforeThePromotionToAdminOnlyAllowsWhatHrMayDo() {
+        AppRole adminRole = new AppRole(RoleName.ADMIN);
+        adminRole.setId(UUID.randomUUID());
+        when(roles.findByIdForUpdate(adminRole.getId())).thenReturn(Optional.of(adminRole));
+        Caller hrToken = new Caller(admin.id(), false, true); // the account is ADMIN by now
+
+        assertThatThrownBy(() -> service.assignRoleToUser(hrToken, id, adminRole.getId()))
+                .satisfies(t -> assertStatus(t, HttpStatus.FORBIDDEN));
+        assertThatThrownBy(() -> service.deleteUser(hrToken, id)).satisfies(t -> assertStatus(t, HttpStatus.FORBIDDEN));
+        AppUserDto deactivateSelf = patch(false);
+        deactivateSelf.setId(admin.id());
+        service.updateUser(hrToken, deactivateSelf);
+        assertThat(administrator.getActive()).isTrue(); // it is an ADMIN account, so HR cannot change the flag
+        assertThat(service.updateUser(hrToken, patch(true)).getName()).isEqualTo("Hannah H.");
+
+        service.assignRoleToUser(admin, id, adminRole.getId());
+        for (ThrowingCallable call : List.<ThrowingCallable>of(
+                () -> service.updateUser(hrToken, patch(false)),
+                () -> service.disableUser(hrToken, id),
+                () -> service.enableUser(hrToken, id),
+                () -> service.assignRoleToUser(hrToken, id, adminRole.getId()),
+                () -> service.removeRoleFromUser(hrToken, id, adminRole.getId()))) {
+            assertThatThrownBy(call).satisfies(t -> assertStatus(t, HttpStatus.FORBIDDEN));
+        }
+        assertThat(user.getActive()).isTrue();
+        assertThat(user.getRoles()).containsExactly("HR", "ADMIN");
+        verifyNoInteractions(tokens);
+
+        service.disableUser(admin, id);
+        assertThat(user.getActive()).isFalse();
     }
 }

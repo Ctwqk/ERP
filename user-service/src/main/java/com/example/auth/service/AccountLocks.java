@@ -3,6 +3,7 @@ package com.example.auth.service;
 import com.example.auth.domain.AppRole.RoleName;
 import com.example.auth.domain.AppUser;
 import com.example.auth.repository.AppUserRepository;
+import com.example.auth.security.Caller;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
@@ -18,8 +19,9 @@ import org.springframework.web.server.ResponseStatusException;
 /**
  * Row locks for account changes. Every change locks the caller and all affected accounts before it reads them, so the
  * caller cannot be disabled or lose a role between the check and the change, and no change overwrites a concurrent one.
- * What the caller may do is decided by the roles in the database at that point, never by those in the token: the token
- * may have been validated before the request had to wait for a change that took the role away.
+ * The caller has a privilege only if both the verified token and the database at that point allow it. The token alone
+ * is not enough because it may have been validated before the request had to wait for a change that took the role away.
+ * The database alone is not enough because a token must not gain a role that was granted after it was issued.
  *
  * <p>Lock order, to rule out deadlocks: first the role row (if a role is involved), then accounts by ascending id.
  */
@@ -37,17 +39,17 @@ public class AccountLocks {
      * caller's account exists and is active. Must run before the transaction loads any of these accounts: Hibernate
      * would return the older state it already has.
      *
-     * @return the accounts that exist and the caller's current roles
+     * @return the accounts that exist and the caller's effective privileges
      */
     @Transactional(propagation = Propagation.MANDATORY)
-    public LockedAccounts lock(UUID callerId, Collection<UUID> accountIds) {
+    public LockedAccounts lock(Caller caller, Collection<UUID> accountIds) {
         TreeSet<UUID> ids = new TreeSet<>(accountIds);
-        ids.add(callerId);
+        ids.add(caller.id());
         Map<UUID, AppUser> locked = new HashMap<>();
         for (UUID id : ids) {
             users.findByIdForUpdate(id).ifPresent(user -> locked.put(id, user));
         }
-        return new LockedAccounts(currentRoles(locked.get(callerId)), locked);
+        return withPrivileges(caller, locked.get(caller.id()), locked);
     }
 
     /**
@@ -55,28 +57,26 @@ public class AccountLocks {
      * surrounding transaction (which must not be read-only) ends, without excluding other reads.
      */
     @Transactional(propagation = Propagation.MANDATORY)
-    public LockedAccounts lockForRead(UUID callerId) {
-        return new LockedAccounts(currentRoles(users.findByIdForShare(callerId).orElse(null)), Map.of());
+    public LockedAccounts lockForRead(Caller caller) {
+        return withPrivileges(caller, users.findByIdForShare(caller.id()).orElse(null), Map.of());
     }
 
-    private static List<String> currentRoles(AppUser caller) {
-        if (caller == null || !caller.getActive()) {
+    /** @param account the caller's account, read from the database under the lock */
+    private static LockedAccounts withPrivileges(Caller caller, AppUser account, Map<UUID, AppUser> locked) {
+        if (account == null || !account.getActive()) {
             throw callerDisabled();
         }
-        return caller.getRoles();
+        List<String> roles = account.getRoles();
+        boolean dbAdmin = roles.contains(RoleName.ADMIN.name());
+        boolean dbManager = dbAdmin || roles.contains(RoleName.HR.name());
+        return new LockedAccounts(caller.tokenAdmin() && dbAdmin, caller.tokenManager() && dbManager, locked);
     }
 
-    /** @param callerRoles read from the database under the lock */
-    public record LockedAccounts(List<String> callerRoles, Map<UUID, AppUser> accounts) {
-
-        public boolean callerIsAdmin() {
-            return callerRoles.contains(RoleName.ADMIN.name());
-        }
-
-        /** ADMIN or HR. */
-        public boolean callerIsManager() {
-            return callerIsAdmin() || callerRoles.contains(RoleName.HR.name());
-        }
+    /**
+     * @param callerIsAdmin   ADMIN according to both the token and the database
+     * @param callerIsManager ADMIN or HR according to both the token and the database
+     */
+    public record LockedAccounts(boolean callerIsAdmin, boolean callerIsManager, Map<UUID, AppUser> accounts) {
 
         public LockedAccounts requireAdmin() {
             if (!callerIsAdmin()) {

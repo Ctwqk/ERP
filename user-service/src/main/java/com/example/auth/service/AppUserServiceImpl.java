@@ -47,7 +47,7 @@ public class AppUserServiceImpl implements AppUserService {
         AppRole defaultRole = appRoleRepository.findByNameForShare(RoleName.USER)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR,
                         "Default role USER is missing"));
-        accountLocks.lock(caller.id(), List.of()).requireManager();
+        accountLocks.lock(caller, List.of()).requireManager();
         if (appUserRepository.findByEmail(email).isPresent()) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "A user with this e-mail already exists");
         }
@@ -64,14 +64,14 @@ public class AppUserServiceImpl implements AppUserService {
 
     @Override
     public AppUserDto getUserByEmail(Caller caller, String email) {
-        accountLocks.lockForRead(caller.id()).requireManager();
+        accountLocks.lockForRead(caller).requireManager();
         return new AppUserDto(appUserRepository.findByEmail(email)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "User not found")));
     }
 
     @Override
     public Page<AppUserDto> searchUsers(Caller caller, String keyword, Boolean active, Pageable pageable) {
-        accountLocks.lockForRead(caller.id()).requireManager();
+        accountLocks.lockForRead(caller).requireManager();
         return appUserRepository.search(keyword, active, pageable).map(AppUserDto::new);
     }
 
@@ -145,7 +145,7 @@ public class AppUserServiceImpl implements AppUserService {
         if (dto.getEmail() != null) {
             user.setEmail(dto.getEmail());
         }
-        if (dto.getActive() != null && locked.callerIsManager()) {
+        if (dto.getActive() != null && mayManage(locked, user)) {
             user.setActive(dto.getActive());
             if (!dto.getActive()) {
                 jwtBlacklistService.revokeUserTokens(user.getId());
@@ -169,16 +169,21 @@ public class AppUserServiceImpl implements AppUserService {
     }
 
     private LockedAccounts lock(Caller caller, UUID id) {
-        return accountLocks.lock(caller.id(), List.of(id));
+        return accountLocks.lock(caller, List.of(id));
     }
 
     /** HR may manage everyone except administrators; ADMIN may manage anyone. */
     private static AppUser managed(LockedAccounts locked, UUID id) {
         AppUser user = locked.requireManager().get(id);
-        if (!locked.callerIsAdmin() && user.getRoles().contains(RoleName.ADMIN.name())) {
+        if (!mayManage(locked, user)) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Only ADMIN can manage an ADMIN account");
         }
         return user;
+    }
+
+    private static boolean mayManage(LockedAccounts locked, AppUser user) {
+        return locked.callerIsAdmin()
+                || locked.callerIsManager() && !user.getRoles().contains(RoleName.ADMIN.name());
     }
 
     private AppUser find(UUID id) {

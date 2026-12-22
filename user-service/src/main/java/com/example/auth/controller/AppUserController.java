@@ -87,7 +87,8 @@ public class AppUserController {
 
     @PostMapping("/assign-role")
     @PreAuthorize("hasAnyRole('ADMIN', 'HR')")
-    @Operation(summary = "Grant a role", description = "HR cannot grant ADMIN.")
+    @Operation(summary = "Grant a role", description = "HR cannot grant ADMIN. The user has "
+            + "to log in again to use the new role.")
     public void assignRole(@RequestParam UUID userId, @RequestParam String roleName) {
         userService.assignRoleToUser(Caller.current(), userId, roleService.getRoleByName(roleName).getId());
     }
