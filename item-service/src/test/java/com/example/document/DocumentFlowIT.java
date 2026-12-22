@@ -33,6 +33,7 @@ import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMock
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.JwtRequestPostProcessor;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders;
@@ -146,6 +147,15 @@ class DocumentFlowIT {
                 .andExpect(jsonPath("$.status").value("APPROVED"))
                 .andExpect(jsonPath("$.docType").value("ORDER"));
 
+        // the spreadsheet is private to its uploader and administrators
+        mvc.perform(get("/api/documents/documents/{id}:download-url", documentId).with(as(other)))
+                .andExpect(status().isForbidden());
+        mvc.perform(get("/api/documents/documents/{id}:download-url", documentId).with(as(uploader)))
+                .andExpect(status().isOk());
+        mvc.perform(get("/api/documents/documents/{id}:download-url", documentId)
+                        .with(as(other).authorities(new SimpleGrantedAuthority("ROLE_ADMIN"))))
+                .andExpect(status().isOk());
+
         // 1) the event went out on the document exchange
         await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
             Object received = rabbit.receiveAndConvert(probe.getName(), 500);
@@ -203,8 +213,9 @@ class DocumentFlowIT {
         mvc.perform(get("/api/items/{id}/documents", itemId).with(as(user)))
                 .andExpect(jsonPath("$[0]").value(documentId));
 
+        // item documents are shared: someone other than the uploader may download them
         String url = JsonPath.read(mvc.perform(get("/api/documents/documents/{id}:download-url", documentId)
-                        .with(as(user))).andExpect(status().isOk()).andReturn().getResponse().getContentAsString(),
+                        .with(as(UUID.randomUUID()))).andExpect(status().isOk()).andReturn().getResponse().getContentAsString(),
                 "$.url");
         HttpResponse<byte[]> download = http.send(HttpRequest.newBuilder(URI.create(url)).GET().build(),
                 HttpResponse.BodyHandlers.ofByteArray());
@@ -226,6 +237,10 @@ class DocumentFlowIT {
                         .content("{\"documentId\":\"%s\"}".formatted((String) JsonPath.read(init, "$.documentId"))))
                 .andExpect(status().isBadRequest());
 
+        mvc.perform(post("/api/documents/{id}/images:init", UUID.randomUUID()).with(as(user))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"filename\":\"po.xlsx\",\"sizeBytes\":1048577,\"linkType\":\"ORDER\"}"))
+                .andExpect(status().isPayloadTooLarge());
         mvc.perform(post("/api/documents/{id}/images:init", UUID.randomUUID()).with(as(user))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"filename\":\"a.bin\",\"sizeBytes\":10}"))

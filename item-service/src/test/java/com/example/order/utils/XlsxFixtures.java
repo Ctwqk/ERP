@@ -2,6 +2,10 @@ package com.example.order.utils;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+import java.util.zip.ZipOutputStream;
 import org.apache.poi.ss.usermodel.Row;
 import org.apache.poi.ss.usermodel.Sheet;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
@@ -30,6 +34,50 @@ public final class XlsxFixtures {
             }
             wb.write(out);
             return out.toByteArray();
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** A valid .xlsx whose only sheet contains the given raw {@code <sheetData>} content. */
+    public static byte[] withSheetData(String sheetData) {
+        return replacePart(orderBySku(), "xl/worksheets/sheet1.xml",
+                "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>"
+                        + sheetData + "</sheetData></worksheet>");
+    }
+
+    /** {@code count} order lines below a header row, each {sku, 1, 25}. */
+    public static byte[] withOrderLines(int count) {
+        StringBuilder rows = new StringBuilder("<row r=\"1\"/>");
+        for (int r = 2; r <= count + 1; r++) {
+            rows.append("<row r=\"").append(r).append("\"><c r=\"B").append(r)
+                    .append("\" t=\"inlineStr\"><is><t>BOLT</t></is></c><c r=\"C").append(r)
+                    .append("\"><v>1</v></c><c r=\"D").append(r).append("\"><v>25</v></c></row>");
+        }
+        return withSheetData(rows.toString());
+    }
+
+    /** Copies the file with one zip entry replaced. */
+    public static byte[] replacePart(byte[] xlsx, String name, String content) {
+        try (ZipInputStream in = new ZipInputStream(new java.io.ByteArrayInputStream(xlsx));
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
+            try (ZipOutputStream out = new ZipOutputStream(bytes)) {
+                boolean replaced = false;
+                for (ZipEntry entry = in.getNextEntry(); entry != null; entry = in.getNextEntry()) {
+                    out.putNextEntry(new ZipEntry(entry.getName()));
+                    if (entry.getName().equals(name)) {
+                        out.write(content.getBytes(StandardCharsets.UTF_8));
+                        replaced = true;
+                    } else {
+                        in.transferTo(out);
+                    }
+                    out.closeEntry();
+                }
+                if (!replaced) {
+                    throw new IllegalArgumentException("No entry " + name);
+                }
+            }
+            return bytes.toByteArray();
         } catch (IOException e) {
             throw new IllegalStateException(e);
         }

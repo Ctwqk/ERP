@@ -16,6 +16,9 @@ public interface DocumentService {
     /** Documents attached to the given item, or all documents when {@code itemId} is null. */
     List<DocumentDto> getDocumentsByItemId(UUID itemId);
 
-    /** Short-lived presigned download URL; only for {@code APPROVED} (fully uploaded) documents. */
-    String downloadUrl(UUID documentId);
+    /**
+     * Short-lived presigned download URL; only for {@code APPROVED} (fully uploaded) documents. ORDER documents are
+     * available to their uploader and to administrators only.
+     */
+    String downloadUrl(UUID documentId, UUID callerId, boolean callerIsAdmin);
 }

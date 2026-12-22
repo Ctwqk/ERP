@@ -8,8 +8,13 @@ import com.example.order.dto.CreateOrderRequest;
 import com.example.order.dto.OrderItemRequest;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
+import org.apache.poi.openxml4j.util.ZipSecureFile;
 import org.apache.poi.ss.usermodel.Cell;
 import org.apache.poi.ss.usermodel.CellType;
 import org.apache.poi.ss.usermodel.FormulaError;
@@ -277,6 +282,78 @@ class ReadXlsxTest {
     void nonSpreadsheetInputIsRejected() {
         assertThatThrownBy(() -> ReadXlsx.readOrder(new ByteArrayInputStream("plain text".getBytes())))
                 .isInstanceOf(Exception.class);
+    }
+
+    @Test
+    void readsAsManyRowsAsAllowedAndRejectsOneMore() throws Exception {
+        byte[] largest = XlsxFixtures.withOrderLines(ReadXlsx.MAX_ROWS);
+
+        assertThat(ReadXlsx.readOrder(new ByteArrayInputStream(largest)).items()).hasSize(ReadXlsx.MAX_ROWS)
+                .allMatch(new OrderItemRequest(null, "BOLT", 1, 25L)::equals);
+        assertRejectedBeforeLoading(XlsxFixtures.withOrderLines(ReadXlsx.MAX_ROWS + 1), "more than 5000 rows");
+    }
+
+    @Test
+    void rejectsSmallFileWith200kRows() {
+        assertRejectedBeforeLoading(XlsxFixtures.withSheetData(numbered("<row r=\"%d\"/>", 200_000)), "more than 5000 rows");
+    }
+
+    @Test
+    void rejectsHugeNumberOfCellsInOneRow() {
+        assertRejectedBeforeLoading(XlsxFixtures.withSheetData("<row>" + numbered("<c s=\"%d\"/>", 300_000) + "</row>"),
+                "too much content");
+    }
+
+    @Test
+    void countsRowsOfAWorksheetThatIsDeclaredAsAnImage() {
+        byte[] file = XlsxFixtures.withSheetData(numbered("<row r=\"%d\"/>", 200_000));
+        byte[] disguised = XlsxFixtures.replacePart(file, "[Content_Types].xml", """
+                <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+                <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+                <Default Extension="xml" ContentType="image/png"/>
+                <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+                </Types>""");
+
+        assertRejectedBeforeLoading(disguised, "more than 5000 rows");
+    }
+
+    @Test
+    void rejectsZipBombs() {
+        byte[] file = XlsxFixtures.withSheetData(" ".repeat(50 * 1024 * 1024));
+
+        assertThat(file.length).isLessThan(ReadXlsx.MAX_FILE_BYTES);
+        assertThatThrownBy(() -> ReadXlsx.readOrder(new ByteArrayInputStream(file)))
+                .hasStackTraceContaining("Zip bomb detected");
+        assertThat(ZipSecureFile.getMaxEntrySize()).isEqualTo(8L * 1024 * 1024);
+        assertThat(ZipSecureFile.getMinInflateRatio()).isEqualTo(0.01);
+    }
+
+    @Test
+    void stopsReadingAFileThatIsTooLarge() {
+        AtomicLong served = new AtomicLong();
+        InputStream endless = new InputStream() {
+            @Override
+            public int read() {
+                served.incrementAndGet();
+                return 'x';
+            }
+        };
+
+        assertThatThrownBy(() -> ReadXlsx.readOrderWithMeta(endless))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("larger than 1048576 bytes");
+        assertThat(served.get()).isEqualTo(ReadXlsx.MAX_FILE_BYTES + 1L);
+    }
+
+    private static String numbered(String element, int count) {
+        return IntStream.rangeClosed(1, count).mapToObj(element::formatted).collect(Collectors.joining());
+    }
+
+    private static void assertRejectedBeforeLoading(byte[] file, String message) {
+        assertThat(file.length).isLessThanOrEqualTo(ReadXlsx.MAX_FILE_BYTES);
+        assertThatThrownBy(() -> ReadXlsx.readOrder(new ByteArrayInputStream(file)))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining(message);
+        assertThatThrownBy(() -> ReadXlsx.readOrderWithMeta(new ByteArrayInputStream(file)))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining(message);
     }
 
     private static void assertRejectedByBothReaders(byte[] file) {

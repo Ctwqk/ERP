@@ -332,6 +332,18 @@ class OrderServiceImplTest {
                 .satisfies(t -> assertStatus(t, HttpStatus.BAD_REQUEST));
     }
     @Test
+    void spreadsheetsBeyondTheLimitsAreBadRequestsAndCreateNothing() {
+        for (byte[] file : List.of(new byte[2 * 1024 * 1024], XlsxFixtures.withOrderLines(5_001))) {
+            Document doc = orderDocument("po.xlsx", Document.Status.APPROVED);
+            when(storage.open(any(), any())).thenReturn(new ByteArrayInputStream(file));
+
+            assertThatThrownBy(() -> service.importOrderFromDocument(doc.getId(), ME))
+                    .satisfies(t -> assertStatus(t, HttpStatus.BAD_REQUEST));
+        }
+        verify(orders, never()).save(any());
+    }
+
+    @Test
     void anotherUserCannotImportOrReadAnOrderThroughItsSourceDocument() {
         Document doc = orderDocument("po.xlsx", Document.Status.APPROVED);
         assertThatThrownBy(() -> service.importOrderFromDocument(doc.getId(), UUID.randomUUID().toString()))

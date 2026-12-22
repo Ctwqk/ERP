@@ -2,6 +2,7 @@ package com.example.document.service;
 
 import com.example.document.domain.Document;
 import com.example.document.domain.Document.Classification;
+import com.example.document.domain.Document.DocType;
 import com.example.document.domain.Document.Encryption;
 import com.example.document.domain.Document.Status;
 import com.example.document.domain.DocumentLink;
@@ -101,8 +102,13 @@ public class DocumentServiceImpl implements DocumentService {
 
     @Override
     @Transactional(readOnly = true)
-    public String downloadUrl(UUID documentId) {
+    public String downloadUrl(UUID documentId, UUID callerId, boolean callerIsAdmin) {
         Document doc = find(documentId);
+        boolean uploader = callerId != null && callerId.equals(doc.getCreatedByUserId());
+        if (doc.getDocType() == DocType.ORDER && !uploader && !callerIsAdmin) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN,
+                    "Only the uploader or an administrator can download an ORDER document");
+        }
         if (doc.getStatus() != Status.APPROVED) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Document is not available yet (upload incomplete)");
         }

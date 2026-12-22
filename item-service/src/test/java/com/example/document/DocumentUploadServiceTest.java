@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -164,6 +165,40 @@ class DocumentUploadServiceTest {
         assertThatThrownBy(() -> service.init(LINK, request("PLANET", 10L, null), USER))
                 .satisfies(t -> status(t, HttpStatus.BAD_REQUEST));
         verify(docs, never()).save(any());
+    }
+
+    @Test
+    void initLimitsOrderDocumentsToOneMegabyte() {
+        long limit = 1024 * 1024;
+        service.init(LINK, request("ORDER", limit, null), USER);
+        verify(docs).save(any());
+
+        clearInvocations(docs, storage);
+        assertThatThrownBy(() -> service.init(LINK, request("ORDER", limit + 1, null), USER))
+                .satisfies(t -> status(t, HttpStatus.PAYLOAD_TOO_LARGE));
+        // The import goes by document type, so linking an ORDER document to an item is no way around the limit.
+        when(items.existsById(LINK)).thenReturn(true);
+        assertThatThrownBy(() -> service.init(LINK, request("ITEM", limit + 1, DocType.ORDER), USER))
+                .satisfies(t -> status(t, HttpStatus.PAYLOAD_TOO_LARGE));
+        verifyNoInteractions(publisher);
+        verify(docs, never()).save(any());
+        verify(storage, never()).presignedPutUrl(any(), any(), anyInt());
+
+        service.init(LINK, request("ITEM", limit + 1, null), USER);
+        verify(docs).save(any());
+    }
+
+    @Test
+    void completeRejectsOversizedOrderRegisteredBeforeTheLimitExisted() {
+        long size = 1024 * 1024 + 1;
+        Document doc = draft(size);
+        when(links.existsByDocumentIdAndLinkId(doc.getId(), LINK)).thenReturn(true);
+        when(storage.stat(any(), any())).thenReturn(Optional.of(stat(size)));
+
+        assertThatThrownBy(() -> service.complete(LINK, new CompleteUploadRequest(doc.getId()), USER, "u"))
+                .satisfies(t -> status(t, HttpStatus.PAYLOAD_TOO_LARGE));
+        assertThat(doc.getStatus()).isEqualTo(Status.DRAFT);
+        verify(publisher, never()).publishUploaded(any());
     }
 
     private Document draft(long size) {

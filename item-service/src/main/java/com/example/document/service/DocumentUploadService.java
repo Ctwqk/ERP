@@ -18,6 +18,7 @@ import com.example.document.repository.DocumentLinkRepository;
 import com.example.document.repository.DocumentRepository;
 import com.example.item.repository.ItemRepository;
 import com.example.order.repository.OrderRepository;
+import com.example.order.utils.ReadXlsx;
 import io.minio.StatObjectResponse;
 import java.time.OffsetDateTime;
 import java.util.List;
@@ -36,6 +37,8 @@ import org.springframework.web.server.ResponseStatusException;
 public class DocumentUploadService {
 
     static final long MAX_SIZE_BYTES = 100L * 1024 * 1024;
+    /** ORDER documents are parsed in memory by the order import, so they get a much lower limit. */
+    static final long MAX_ORDER_SIZE_BYTES = ReadXlsx.MAX_FILE_BYTES;
     static final int UPLOAD_URL_SECONDS = 10 * 60;
 
     private final DocumentStorage storage;
@@ -66,6 +69,9 @@ public class DocumentUploadService {
                     "sizeBytes must be between 1 and " + MAX_SIZE_BYTES);
         }
         LinkType linkType = resolveLinkType(req.linkType());
+        DocType docType = req.docType() != null ? req.docType()
+                : linkType == LinkType.ORDER ? DocType.ORDER : DocType.ITEM;
+        rejectOversizedOrder(docType, req.sizeBytes());
         if (linkType == LinkType.ITEM && !itemRepo.existsById(linkId)) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Item not found");
         }
@@ -81,8 +87,7 @@ public class DocumentUploadService {
 
         UUID docId = UUID.randomUUID();
         Document doc = new Document();
-        doc.setDocType(req.docType() != null ? req.docType()
-                : linkType == LinkType.ORDER ? DocType.ORDER : DocType.ITEM);
+        doc.setDocType(docType);
         doc.setTitle(req.filename());
         doc.setOriginalFilename(req.filename());
         doc.setMimeType(req.contentType());
@@ -126,6 +131,7 @@ public class DocumentUploadService {
         StatObjectResponse stat = storage.stat(doc.getBucket(), doc.getObjectKey())
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.CONFLICT,
                         "No object found in storage - upload the file to the presigned URL first"));
+        rejectOversizedOrder(doc.getDocType(), stat.size());
         if (doc.getSizeBytes() != null && stat.size() != doc.getSizeBytes()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
                     "Size mismatch: declared %d bytes, stored %d bytes".formatted(doc.getSizeBytes(), stat.size()));
@@ -137,6 +143,13 @@ public class DocumentUploadService {
         documentEventPublisher.publishUploaded(new DocumentUploadEvent(List.of(doc.getId()), doc.getDocType().name(),
                 linkId, null, userId, username));
         return new CompleteUploadResponse(true);
+    }
+
+    private static void rejectOversizedOrder(DocType docType, long sizeBytes) {
+        if (docType == DocType.ORDER && sizeBytes > MAX_ORDER_SIZE_BYTES) {
+            throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE,
+                    "ORDER documents must not be larger than " + MAX_ORDER_SIZE_BYTES + " bytes");
+        }
     }
 
     private static LinkType resolveLinkType(String linkType) {

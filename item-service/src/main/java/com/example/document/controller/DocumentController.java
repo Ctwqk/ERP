@@ -90,7 +90,8 @@ public class DocumentController {
     @PostMapping("/{linkId}/images:complete")
     @Operation(summary = "Step 2 of an upload: verify the stored object and publish the upload event",
             description = "Publishes `document.file.upload` on RabbitMQ. An uploaded ORDER spreadsheet (.xlsx) is "
-                    + "imported as an order by item-service; notification-service tells the uploader.")
+                    + "imported as an order by item-service; notification-service tells the uploader. ORDER "
+                    + "documents are limited to 1 MB, everything else to 100 MB.")
     public CompleteUploadResponse complete(@PathVariable UUID linkId, @Valid @RequestBody CompleteUploadRequest req,
             Authentication authentication) {
         return uploadService.complete(linkId, req, JwtUsers.userId(authentication),
@@ -98,8 +99,10 @@ public class DocumentController {
     }
 
     @GetMapping("/documents/{documentId}:download-url")
-    @Operation(summary = "Presigned GET URL (5 minutes) for an approved document")
-    public Map<String, String> downloadUrl(@PathVariable UUID documentId) {
-        return Map.of("url", documentService.downloadUrl(documentId));
+    @Operation(summary = "Presigned GET URL (5 minutes) for an approved document",
+            description = "ORDER documents can only be downloaded by their uploader or an ADMIN.")
+    public Map<String, String> downloadUrl(@PathVariable UUID documentId, Authentication authentication) {
+        boolean admin = authentication.getAuthorities().stream().anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()));
+        return Map.of("url", documentService.downloadUrl(documentId, JwtUsers.userId(authentication), admin));
     }
 }
