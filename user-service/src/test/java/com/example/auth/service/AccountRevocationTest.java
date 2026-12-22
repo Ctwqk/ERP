@@ -6,6 +6,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -30,6 +31,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
@@ -47,7 +49,7 @@ class AccountRevocationTest {
 
     private final PasswordEncoder encoder = new BCryptPasswordEncoder(4);
     private final UUID id = UUID.randomUUID();
-    private final Caller admin = new Caller(UUID.randomUUID(), true, true);
+    private final Caller admin = new Caller(UUID.randomUUID(), true, false);
     private final Caller self = new Caller(id, false, true);
     private final AppRole hr = new AppRole(RoleName.HR);
     private final AppUser administrator = new AppUser("Ada", "admin@erp.test", "x");
@@ -210,11 +212,79 @@ class AccountRevocationTest {
     }
 
     @Test
+    void swappingAdminAndHrLeavesNoRoleInCommonSoTheOldTokenAllowsNothing() {
+        AppRole sale = new AppRole(RoleName.SALE);
+        sale.setId(UUID.randomUUID());
+        when(roles.findByIdForUpdate(sale.getId())).thenReturn(Optional.of(sale));
+        when(roles.findByNameForShare(RoleName.USER)).thenReturn(Optional.of(new AppRole(RoleName.USER)));
+        lenient().when(users.findByIdForShare(admin.id())).thenReturn(Optional.of(administrator));
+        lenient().when(users.findByIdForShare(id)).thenReturn(Optional.of(user));
+        UUID target = UUID.randomUUID();
+        AppUser other = new AppUser("Otto", "otto@erp.test", "x");
+        other.setId(target);
+        lenient().when(users.findByIdForUpdate(target)).thenReturn(Optional.of(other));
+        AppUserDto change = patch(false);
+        change.setId(target);
+
+        for (Caller swapped : List.of(
+                new Caller(admin.id(), false, true),    // token {HR}, database {ADMIN}
+                new Caller(id, true, false))) {         // token {ADMIN}, database {HR}
+            for (ThrowingCallable call : List.<ThrowingCallable>of(
+                    () -> service.createUser(swapped, "New", "new@erp.test", "new-password"),
+                    () -> service.getUserByEmail(swapped, "otto@erp.test"),
+                    () -> service.searchUsers(swapped, null, null, Pageable.unpaged()),
+                    () -> service.updateUser(swapped, change),
+                    () -> service.disableUser(swapped, target),
+                    () -> service.enableUser(swapped, target),
+                    () -> service.assignRoleToUser(swapped, target, sale.getId()),
+                    () -> service.removeRoleFromUser(swapped, target, sale.getId()),
+                    () -> service.deleteUser(swapped, target))) {
+                assertThatThrownBy(call).satisfies(t -> assertStatus(t, HttpStatus.FORBIDDEN));
+            }
+            AppUserDto deactivateSelf = patch(false);
+            deactivateSelf.setId(swapped.id());
+            service.updateUser(swapped, deactivateSelf); // like any user: the name, but not the flag
+        }
+        assertThat(List.of(user, administrator, other)).allMatch(AppUser::getActive);
+        assertThat(other.getName()).isEqualTo("Otto");
+        assertThat(other.getRoles()).isEmpty();
+        verify(users, never()).save(any());
+        verify(users, never()).delete(any());
+        verifyNoInteractions(tokens);
+    }
+
+    @Test
+    void onlyRolesInBothTheTokenAndTheDatabaseCount() {
+        AccountLocks locks = new AccountLocks(users);
+        for (int bits = 0; bits < 16; bits++) {
+            boolean tokenAdmin = (bits & 1) != 0;
+            boolean tokenHr = (bits & 2) != 0;
+            boolean dbAdmin = (bits & 4) != 0;
+            boolean dbHr = (bits & 8) != 0;
+            user.getUserRoles().clear();
+            if (dbAdmin) {
+                user.addUserRole(new AppUserRole(user, new AppRole(RoleName.ADMIN)));
+            }
+            if (dbHr) {
+                user.addUserRole(new AppUserRole(user, hr));
+            }
+
+            AccountLocks.LockedAccounts locked = locks.lock(new Caller(id, tokenAdmin, tokenHr), List.of());
+
+            String held = "token ADMIN=%s HR=%s, database ADMIN=%s HR=%s"
+                    .formatted(tokenAdmin, tokenHr, dbAdmin, dbHr);
+            assertThat(locked.callerIsAdmin()).as(held).isEqualTo(tokenAdmin && dbAdmin);
+            assertThat(locked.callerIsManager()).as(held).isEqualTo(tokenAdmin && dbAdmin || tokenHr && dbHr);
+        }
+    }
+
+    @Test
     void tokenFromBeforeThePromotionToAdminOnlyAllowsWhatHrMayDo() {
         AppRole adminRole = new AppRole(RoleName.ADMIN);
         adminRole.setId(UUID.randomUUID());
         when(roles.findByIdForUpdate(adminRole.getId())).thenReturn(Optional.of(adminRole));
-        Caller hrToken = new Caller(admin.id(), false, true); // the account is ADMIN by now
+        administrator.addUserRole(new AppUserRole(administrator, hr));
+        Caller hrToken = new Caller(admin.id(), false, true); // the account got ADMIN since then, and kept HR
 
         assertThatThrownBy(() -> service.assignRoleToUser(hrToken, id, adminRole.getId()))
                 .satisfies(t -> assertStatus(t, HttpStatus.FORBIDDEN));

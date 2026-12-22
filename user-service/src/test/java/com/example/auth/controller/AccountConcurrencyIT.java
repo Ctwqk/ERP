@@ -25,6 +25,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.RepeatedTest;
@@ -76,7 +77,7 @@ class AccountConcurrencyIT {
     @BeforeEach
     void setUp() throws Exception {
         admin = tokenOf(login("admin@erp.test", "admin-test-password"));
-        adminCaller = new Caller(users.findByEmail("admin@erp.test").orElseThrow().getId(), true, true);
+        adminCaller = new Caller(users.findByEmail("admin@erp.test").orElseThrow().getId(), true, false);
     }
 
     @AfterEach
@@ -217,6 +218,10 @@ class AccountConcurrencyIT {
         };
     }
 
+    private UUID idOf(RoleName name) {
+        return roles.findByName(name).orElseThrow().getId();
+    }
+
     private List<String> rolesOf(Account account) {
         return jdbc.queryForList("select r.name from app_user_roles ur join app_roles r on r.id = ur.role_id "
                 + "where ur.user_id = ? order by r.name", String.class, account.id());
@@ -241,7 +246,7 @@ class AccountConcurrencyIT {
         MockHttpServletResponse response = sendWhileUncommitted(
                 () -> jdbc.queryForList("select id from app_user where id = ? for update", a.id()),
                 () -> send(token, request),
-                () -> service.removeRoleFromUser(new Caller(b.id(), true, true), a.id(), adminRole));
+                () -> service.removeRoleFromUser(new Caller(b.id(), true, false), a.id(), adminRole));
 
         assertThat(response.getStatus()).isEqualTo(403); // 401 would mean that it had not passed token validation
         assertThat(response.getContentAsString())
@@ -275,6 +280,41 @@ class AccountConcurrencyIT {
         assertThat(rolesOf(other)).containsExactly("USER");
         assertThat(active(other)).isTrue();
         assertThat(send(tokenOf(login(a.email(), PASSWORD)), privileged(action, a, other)).getStatus()).isEqualTo(200);
+    }
+
+    /**
+     * The caller's roles change while the request waits for the caller's account. ADMIN and HR may both do these things,
+     * but one of them in the token and only the other one in the database is no role in common.
+     */
+    @ParameterizedTest
+    @CsvSource({
+            "HR, HR, ADMIN, update, 403", "HR, HR, ADMIN, disable, 403", "HR, HR, ADMIN, list, 403",
+            "ADMIN, ADMIN, HR, update, 403", "ADMIN, ADMIN, HR, disable, 403", "ADMIN, ADMIN, HR, list, 403",
+            "HR, , ADMIN, update, 200", "HR, , ADMIN, list, 200", // HR is still in both
+            "ADMIN HR, ADMIN, , update, 200", "ADMIN HR, ADMIN, , list, 200",
+            "ADMIN HR, HR, , update, 200", "ADMIN HR, HR, , list, 200"})
+    void requestThatWaitsWhileItsCallersRolesChangeNeedsARoleThatStayed(String before, RoleName removed,
+            RoleName granted, String action, int status) throws Exception {
+        Account a = account(Stream.of(before.split(" ")).map(RoleName::valueOf).toArray(RoleName[]::new));
+        Account other = account(RoleName.USER);
+        String token = tokenOf(login(a.email(), PASSWORD));
+
+        MockHttpServletResponse response = sendWhileUncommitted(
+                () -> jdbc.queryForList("select id from app_user where id = ? for update", a.id()),
+                () -> send(token, privileged(action, a, other)),
+                () -> {
+                    if (removed != null) {
+                        service.removeRoleFromUser(adminCaller, a.id(), idOf(removed));
+                    }
+                    if (granted != null) {
+                        service.assignRoleToUser(adminCaller, a.id(), idOf(granted));
+                    }
+                });
+
+        assertThat(response.getStatus()).isEqualTo(status);
+        boolean changed = status == 200 && !action.equals("list");
+        assertThat(active(other)).isEqualTo(!changed);
+        assertThat(users.findById(other.id()).orElseThrow().getName()).isEqualTo(changed ? "changed" : "Test");
     }
 
     /** The same requests succeed if the administrator keeps the role, so it is the demotion that rejects them. */

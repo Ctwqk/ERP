@@ -19,9 +19,10 @@ import org.springframework.web.server.ResponseStatusException;
 /**
  * Row locks for account changes. Every change locks the caller and all affected accounts before it reads them, so the
  * caller cannot be disabled or lose a role between the check and the change, and no change overwrites a concurrent one.
- * The caller has a privilege only if both the verified token and the database at that point allow it. The token alone
- * is not enough because it may have been validated before the request had to wait for a change that took the role away.
- * The database alone is not enough because a token must not gain a role that was granted after it was issued.
+ * The caller has a role only if both the verified token and the database at that point have that same role. The token
+ * alone is not enough because it may have been validated before the request had to wait for a change that took the
+ * role away. The database alone is not enough because a token must not gain a role that was granted after it was
+ * issued. So a token with only HR gives no privilege to someone who is only ADMIN by now, nor the other way round.
  *
  * <p>Lock order, to rule out deadlocks: first the role row (if a role is involved), then accounts by ascending id.
  */
@@ -67,14 +68,14 @@ public class AccountLocks {
             throw callerDisabled();
         }
         List<String> roles = account.getRoles();
-        boolean dbAdmin = roles.contains(RoleName.ADMIN.name());
-        boolean dbManager = dbAdmin || roles.contains(RoleName.HR.name());
-        return new LockedAccounts(caller.tokenAdmin() && dbAdmin, caller.tokenManager() && dbManager, locked);
+        boolean admin = caller.tokenAdmin() && roles.contains(RoleName.ADMIN.name());
+        boolean hr = caller.tokenHr() && roles.contains(RoleName.HR.name());
+        return new LockedAccounts(admin, admin || hr, locked);
     }
 
     /**
      * @param callerIsAdmin   ADMIN according to both the token and the database
-     * @param callerIsManager ADMIN or HR according to both the token and the database
+     * @param callerIsManager ADMIN according to both, or HR according to both
      */
     public record LockedAccounts(boolean callerIsAdmin, boolean callerIsManager, Map<UUID, AppUser> accounts) {
 

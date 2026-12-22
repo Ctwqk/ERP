@@ -180,14 +180,13 @@ class DisabledCallerTest {
         List<String> managerCalls = List.of("list", "getByEmail", "update other", "createUser", "assignRole self",
                 "assignRole other", "assignRole ADMIN self", "removeRole", "disableUser", "enableUser self",
                 "enableUser other", "delete user", "delete role");
-        List<String> adminCalls = List.of("assignRole ADMIN self", "delete user", "delete role");
         return Stream.of(
                 rejected(RoleName.ADMIN, RoleName.USER, managerCalls),
                 rejected(RoleName.HR, RoleName.USER, managerCalls),
-                rejected(RoleName.ADMIN, RoleName.HR, adminCalls),
+                rejected(RoleName.ADMIN, RoleName.HR, managerCalls),
                 rejected(RoleName.USER, RoleName.HR, managerCalls),
                 rejected(RoleName.USER, RoleName.ADMIN, managerCalls),
-                rejected(RoleName.HR, RoleName.ADMIN, adminCalls)).flatMap(calls -> calls);
+                rejected(RoleName.HR, RoleName.ADMIN, managerCalls)).flatMap(calls -> calls);
     }
 
     @Test

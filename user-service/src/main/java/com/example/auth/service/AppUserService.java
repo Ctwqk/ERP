@@ -7,10 +7,10 @@ import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 
 /**
- * Every method that takes a {@link Caller} fails with 403 when the caller's account is disabled or gone or does not have
- * the required role in both the token and the database. ADMIN and HR may do everything here, unless noted otherwise,
- * but HR cannot touch ADMIN accounts. The check and the action happen under the same row locks (see
- * {@link AccountLocks}).
+ * Every method that takes a {@link Caller} fails with 403 when the caller's account is disabled or gone or does not
+ * have the required role in both the token and the database (the same role in both). ADMIN and HR may do everything
+ * here, unless noted otherwise, but HR cannot touch ADMIN accounts. The check and the action happen under the same row
+ * locks (see {@link AccountLocks}).
  */
 public interface AppUserService {
     AppUserDto createUser(Caller caller, String userName, String email, String password);
